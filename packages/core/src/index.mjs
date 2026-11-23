@@ -23,3 +23,5 @@ export {
 export {
   getAdapter, emptyUsage, totalTokens, parseNyitlUsage, claudeArgv, parseClaudeUsage, codexArgv, parseCodexUsage, agyArgv, parseAgyUsage,
 } from './adapters/index.mjs';
+export { buildPrompt } from './prompt.mjs';
+export { normalizeOutput, failureSignature } from './signature.mjs';
