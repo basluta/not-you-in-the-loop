@@ -20,7 +20,13 @@ function describeReceipt(r) {
   const out = [`Iteration ${r.iteration} (round ${r.round}) ended with verdict ${r.verdict}.`];
   for (const g of r.gates.filter((x) => x.status === 'fail')) {
     out.push('', `## Gate ${g.name} failed: ${g.details}`);
-    if (g.outputTail) out.push('', '```text', g.outputTail.replace(/\n$/, ''), '```');
+    if (g.outputTail.trim()) {
+      const tail = g.outputTail.replace(/\r\n/g, '\n').replace(/\n$/, '');
+      // A fence longer than any run of backticks in the output, so it cannot be closed early.
+      const longest = Math.max(2, ...Array.from(tail.matchAll(/`+/g), (m) => m[0].length));
+      const fence = '`'.repeat(longest + 1);
+      out.push('', `${fence}text`, tail, fence);
+    }
   }
   if (r.violations.length) {
     out.push('', '## Violations (these changes were reverted)');

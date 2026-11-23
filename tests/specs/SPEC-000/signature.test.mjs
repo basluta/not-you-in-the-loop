@@ -65,8 +65,57 @@ test('only error-like lines are kept when there are some', () => {
 });
 
 test('gates without output differ by details', () => {
-  const a = failureSignature([gate('builder', 'fail', { details: 'timeout after 1200000 ms of silence' })], []);
-  const b = failureSignature([gate('builder', 'fail', { details: 'exit code 1' })], []);
+  const a = failureSignature([gate('builder', 'fail', { details: 'timeout after 1200000 ms of silence', exitCode: null })], []);
+  const b = failureSignature([gate('builder', 'fail', { details: 'killed: the adapter process vanished', exitCode: null })], []);
   assert.notEqual(a, b);
   assert.equal(a, failureSignature([gate('builder', 'fail', { details: 'timeout after 1200000 ms of silence', output: '' })], []));
+});
+
+test('only real temp paths are stripped; project paths and versions are kept', () => {
+  assert.notEqual(normalizeOutput('Error at /repo/tmp/a.mjs:1'), normalizeOutput('Error at /repo/tmp/b.mjs:2'));
+  assert.notEqual(normalizeOutput('Error in src/tmpfile.mjs:10'), normalizeOutput('Error in src/tmpl.mjs:20'));
+  assert.equal(normalizeOutput('Error at /private/tmp/x/a.mjs:1'), normalizeOutput('Error at /tmp/y/b.mjs:9'));
+  assert.equal(normalizeOutput('Error at file:///tmp/x/a.mjs:1'), normalizeOutput('Error at file:///private/var/folders/q/b.mjs:2'));
+  const saved = process.env.TMPDIR;
+  try {
+    process.env.TMPDIR = '/custom/scratch';
+    assert.equal(normalizeOutput('Error at /custom/scratch/run-1/a.mjs:3'), normalizeOutput('Error at /custom/scratch/run-2/a.mjs:4'));
+    assert.notEqual(normalizeOutput('Error at /custom/scratchpad/a.mjs:3'), normalizeOutput('Error at /custom/scratchpad/b.mjs:3'));
+  } finally {
+    if (saved === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = saved;
+  }
+  assert.notEqual(normalizeOutput('Error: v2s failed'), normalizeOutput('Error: v3s failed'));
+  assert.notEqual(normalizeOutput('Error: version 1.2.3s'), normalizeOutput('Error: version 1.2.4s'));
+});
+
+test('colon CSI and OSC hyperlinks are stripped', () => {
+  const esc = String.fromCharCode(27);
+  const bel = String.fromCharCode(7);
+  assert.equal(normalizeOutput(`${esc}[38:5:196mError: red${esc}[0m`), 'Error: red');
+  assert.equal(normalizeOutput(`${esc}]8;;https://x.test${bel}Error: link${esc}]8;;${bel}`), 'Error: link');
+  assert.equal(normalizeOutput(`${esc}]8;;https://x.test${esc}\\Error: st${esc}]8;;${esc}\\`), 'Error: st');
+});
+
+test('output that normalizes to nothing falls back to details', () => {
+  const esc = String.fromCharCode(27);
+  const a = failureSignature([gate('test', 'fail', { output: '\n', details: 'first' })], []);
+  const b = failureSignature([gate('test', 'fail', { output: `${esc}[0m\n`, details: 'second' })], []);
+  assert.notEqual(a, b);
+  assert.equal(a, failureSignature([gate('test', 'fail', { details: 'first' })], []));
+});
+
+test('the first failed gate is chosen; verify-side-effects hashes its violations', () => {
+  const builderFail = gate('builder', 'fail', { details: 'exit 1', exitCode: 1 });
+  const scopeFail = gate('scope', 'fail', { details: 'x' });
+  const testFail = gate('test', 'fail', { output: 'not ok 1', exitCode: 1 });
+  const vse = gate('verify-side-effects', 'fail', { details: 'locked file rewritten' });
+  /** @type {import('../../../packages/core/src/types.mjs').Violation[]} */
+  const v = [{ path: 'tests/a.test.mjs', rule: 'locked-modified' }, { path: 'b.md', rule: 'outside-allow' }];
+  assert.equal(failureSignature([builderFail, testFail], v), failureSignature([builderFail], v));
+  assert.equal(failureSignature([scopeFail, testFail, vse], v), failureSignature([scopeFail], v));
+  const both = failureSignature([testFail, vse], v);
+  assert.equal(both, createHash('sha256').update('verify-side-effects:-:b.md:outside-allow\ntests/a.test.mjs:locked-modified').digest('hex'));
+  assert.equal(both, failureSignature([testFail, { ...vse, details: 'other words' }], [v[1], v[0]]));
+  assert.notEqual(both, failureSignature([testFail, vse], [v[0]]));
 });

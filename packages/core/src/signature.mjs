@@ -6,14 +6,25 @@ import { tmpdir } from 'node:os';
 /** @typedef {import('./types.mjs').Violation} Violation */
 
 const ESC = String.fromCharCode(27);
-const ANSI = new RegExp(`${ESC}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
+const BEL = String.fromCharCode(7);
+// CSI sequences (colon sub-parameters included) and OSC sequences such as hyperlinks.
+const ANSI = new RegExp(`${ESC}(?:\\[[0-9:;<=>?]*[ -/]*[@-~]|\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\))`, 'g');
 const ISO_TIMESTAMP = /\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g;
-const DURATION = /\d+(\.\d+)?\s?(ms|s)\b/g;
+const DURATION = /(?<![\w.])\d+(?:\.\d+)?\s?(?:ms|s)\b/g;
 const escapeRe = (/** @type {string} */ s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const TEMP_PATHS = new RegExp(
-  [String.raw`(?:/private)?/tmp/\S*`, String.raw`(?:/private)?/var/folders/\S*`, `${escapeRe(tmpdir())}\\S*`].join('|'),
-  'g',
-);
+/** A temp path starts a token (or follows `file://`). */
+const PATH_START = String.raw`(?<=^|[\s('"\x60=:;,[{]|file://)`;
+
+/**
+ * Temp-directory paths, built from the current `os.tmpdir()` on every call.
+ * @returns {RegExp}
+ */
+function tempPaths() {
+  const parts = [String.raw`(?:/private)?/tmp/\S*`, String.raw`(?:/private)?/var/folders/\S*`];
+  const tmp = tmpdir().replace(/[\\/]+$/, '');
+  if (tmp) parts.push(`${escapeRe(tmp)}(?:/\\S*)?(?=$|[\\s'")\\],:;])`);
+  return new RegExp(parts.map((p) => `${PATH_START}${p}`).join('|'), 'g');
+}
 const KEEP = /error|fail|assert|expected|✖|not ok/i;
 const FALLBACK_LINES = 20;
 
@@ -27,7 +38,7 @@ export function normalizeOutput(text) {
   const lines = text
     .replace(ANSI, '')
     .replace(ISO_TIMESTAMP, '')
-    .replace(TEMP_PATHS, '')
+    .replace(tempPaths(), '')
     .replace(DURATION, '')
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -52,6 +63,6 @@ export function failureSignature(gates, violations) {
   if (chosen.name === 'test' && sideEffects) chosen = sideEffects;
   const body = chosen.name === 'scope' || chosen.name === 'verify-side-effects'
     ? violations.map((v) => `${v.path ?? ''}:${v.rule}`).sort().join('\n')
-    : normalizeOutput(chosen.output ? chosen.output : chosen.details);
+    : (chosen.output ? normalizeOutput(chosen.output) : '') || normalizeOutput(chosen.details);
   return createHash('sha256').update(`${chosen.name}:${chosen.exitCode ?? '-'}:${body}`).digest('hex');
 }

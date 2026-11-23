@@ -68,7 +68,11 @@ test('the rules block lists the forbidden git commands, scope.allow and locked f
 test('reopen feedback is verbatim and precedes the last receipt', () => {
   const note = 'Login breaks on Safari.\n  Steps: open /login, press Enter.';
   const p = build({ reopenFeedback: [{ spec: 'SPEC-001', round: 1, note }, { spec: 'SPEC-004', round: 2, note: 'API returns 500' }], lastReceipt: receipt });
-  const section = p.slice(p.indexOf('# HUMAN VERIFICATION FAILED'), p.indexOf('# Last receipt'));
+  const reopenAt = p.indexOf('# HUMAN VERIFICATION FAILED');
+  const receiptAt = p.indexOf('# Last receipt');
+  assert.ok(reopenAt >= 0);
+  assert.ok(receiptAt > reopenAt);
+  const section = p.slice(reopenAt, receiptAt);
   assert.ok(section.includes(note));
   assert.ok(section.includes('SPEC-001'));
   assert.ok(section.includes('round 1'));
@@ -98,4 +102,28 @@ test('no feedback sections when there is nothing to report', () => {
   const noContext = build({ contextFiles: [], verifyCommands: [] });
   assert.ok(!noContext.includes('# Context:'));
   assert.ok(noContext.includes('# Execution context'));
+});
+
+test('the last receipt lists only failed gates, their details, safe fences and every violation', () => {
+  const tail = 'expected:\n```js\nx\n```\r\n';
+  const r = {
+    ...receipt,
+    violations: [{ path: 'docs/notes.md', rule: /** @type {const} */ ('outside-allow') }, { path: null, rule: /** @type {const} */ ('agent-commit') }],
+    gates: [
+      { name: 'scope', status: /** @type {const} */ ('pass'), details: 'scope fine', outputTail: '', usage: null },
+      { name: 'test', status: /** @type {const} */ ('fail'), details: 'test failed (exit 1)', outputTail: tail, usage: null },
+      { name: 'auditor', status: /** @type {const} */ ('skip'), details: 'auditor skipped', outputTail: '', usage: null },
+      { name: 'custom', status: /** @type {const} */ ('fail'), details: 'whitespace only', outputTail: ' \n', usage: null },
+    ],
+  };
+  const section = build({ lastReceipt: r }).split('# Last receipt')[1];
+  assert.ok(section.includes('test failed (exit 1)'));
+  assert.ok(!section.includes('scope fine'));
+  assert.ok(!section.includes('auditor skipped'));
+  assert.ok(section.includes('docs/notes.md: outside-allow'));
+  assert.ok(section.includes('(repository): agent-commit'));
+  assert.ok(section.includes('````text\nexpected:\n```js\nx\n```\n````'), 'the fence is longer than any run of backticks in the output');
+  assert.ok(!section.includes('\r'));
+  const custom = section.slice(section.indexOf('whitespace only'));
+  assert.ok(!custom.includes('```'), 'no empty block for whitespace-only output');
 });
