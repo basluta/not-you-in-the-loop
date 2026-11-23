@@ -23,14 +23,14 @@ test('closure header lowercases the title, applies scope and truncates to 100', 
 
 test('closure trailers come in the fixed order with round-only usage', () => {
   const m = buildClosureMessage({
-    frontmatter: fm({ commit: { type: 'feat', trailers: { 'Changelog-IT': 'nuovo gate' } } }),
+    frontmatter: fm({ commit: { type: 'feat', trailers: { 'Changelog-IT': 'new gate' } } }),
     configTrailers: { 'Team-Ticket': 'NY-1' },
     ...usage,
   });
   const lines = m.split('\n');
   assert.equal(lines[1], '');
   assert.deepEqual(lines.slice(2).filter(Boolean), [
-    'Changelog-IT: nuovo gate',
+    'Changelog-IT: new gate',
     'Team-Ticket: NY-1',
     'Nyitl-Spec: SPEC-001',
     'Nyitl-Round: 2',

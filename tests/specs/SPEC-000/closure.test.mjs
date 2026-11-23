@@ -156,6 +156,7 @@ test('retry and fatal rewrite the passing receipt as fail [commit] with the hook
   try {
     await hook(c.p, 'pre-commit', 'if git diff --cached --name-only | grep -q src/two.txt; then echo "lint: two.txt is ugly"; exit 1; fi');
     const r = await c.close();
+    assert.equal(r.outcome, 'retry');
     const saved = JSON.parse(await readFile(join(c.store.paths.receipts('SPEC-001'), '0002.json'), 'utf8'));
     assert.equal(saved.verdict, 'fail');
     const commit = saved.gates.find((/** @type {any} */ g) => g.name === 'commit');
@@ -178,14 +179,45 @@ test('pre-commit failing on the spec alone is fatal', async () => {
     assert.equal(r.outcome, 'fatal');
     assert.match(r.output, /specs are frozen/);
     assert.equal(await isClean(c.p.dir), true);
-    assert.equal(JSON.parse(await readFile(join(c.store.paths.receipts('SPEC-001'), '0002.json'), 'utf8')).verdict, 'fail');
+    const saved = JSON.parse(await readFile(join(c.store.paths.receipts('SPEC-001'), '0002.json'), 'utf8'));
+    assert.equal(saved.verdict, 'fail');
+    assert.match(saved.gates.at(-1).outputTail, /specs are frozen/);
+    assert.match(saved.failureSignature, /^[0-9a-f]{64}$/);
+    assert.equal(saved.checkpoint, await c.p.git('rev-parse', 'refs/nyitl/checkpoints/SPEC-001/iter-2'));
+    assert.equal(JSON.parse(await readFile(c.store.paths.lastReceipt, 'utf8')).verdict, 'fail');
   } finally {
     await c.p.cleanup();
   }
 });
 
+test('a whole-tree pre-commit hook failing on the agent code is a retry, not fatal', async () => {
+  const c = await closable();
+  try {
+    await hook(c.p, 'pre-commit', 'if [ -f src/two.txt ] && grep -q "iteration 2" src/two.txt; then echo "lint: src/two.txt"; exit 1; fi');
+    const r = await c.close();
+    assert.equal(r.outcome, 'retry');
+  } finally {
+    await c.p.cleanup();
+  }
+});
+
+test('a hook that rewrites the spec or always leaves files behind is fatal', async () => {
+  for (const body of ['echo "# formatted" >> specs/SPEC-001.md; git add specs/SPEC-001.md', 'touch always-generated.txt']) {
+    const c = await closable();
+    try {
+      await hook(c.p, 'pre-commit', `${body}; exit 0`);
+      const r = await c.close();
+      assert.equal(r.outcome, 'fatal', body);
+      assert.equal(await isClean(c.p.dir), true, body);
+    } finally {
+      await c.p.cleanup();
+    }
+  }
+});
+
 test('a hook that rewrites files or leaves untracked files is a pre-commit failure', async () => {
-  for (const body of ['echo "formatted" >> src/two.txt', 'touch src/generated.txt']) {
+  const staged = 'git diff --cached --name-only | grep -q src/two.txt';
+  for (const body of [`if ${staged}; then echo "formatted" >> src/two.txt; fi`, `if ${staged}; then touch src/generated.txt; fi`, `if ${staged}; then echo "fixed" >> src/two.txt; git add src/two.txt; fi`]) {
     const c = await closable();
     try {
       await hook(c.p, 'pre-commit', `${body}; exit 0`);
@@ -205,7 +237,7 @@ test('commit-msg failure is fatal at preflight and at closure', async () => {
     const pre = await preflightCommitMsg({ repo: c.p.dir, message: 'feat(core): x\n\nNyitl-Spec: SPEC-001\n' });
     assert.equal(pre.ok, false);
     assert.match(pre.output, /missing Changelog-IT/);
-    assert.equal((await preflightCommitMsg({ repo: c.p.dir, message: 'feat: x\n\nChangelog-IT: voce\n' })).ok, true);
+    assert.equal((await preflightCommitMsg({ repo: c.p.dir, message: 'feat: x\n\nChangelog-IT: entry\n' })).ok, true);
     const r = await c.close();
     assert.equal(r.outcome, 'fatal');
     assert.match(r.output, /missing Changelog-IT/);
@@ -218,10 +250,13 @@ test('commit-msg failure is fatal at preflight and at closure', async () => {
 test('failing post-commit is only a warning', async () => {
   const c = await closable();
   try {
-    await hook(c.p, 'post-commit', 'echo "notify failed"; exit 3');
+    await hook(c.p, 'post-commit', 'echo run >> .nyitl/post-commit-runs; echo "notify failed"; exit 3');
+    await hook(c.p, 'prepare-commit-msg', 'echo "Injected: yes" >> "$1"');
     const r = await c.close();
     assert.equal(r.outcome, 'built');
     assert.ok(r.receipt.warnings.some((w) => /post-commit/.test(w) && /notify failed/.test(w)));
+    assert.equal(await c.p.read('.nyitl/post-commit-runs'), 'run\n', 'post-commit runs exactly once');
+    assert.doesNotMatch(await c.p.git('log', '-1', '--format=%B'), /Injected/, 'prepare-commit-msg never edits the closure message');
   } finally {
     await c.p.cleanup();
   }
@@ -319,5 +354,65 @@ test('signArgs places valid commit flags', async () => {
     assert.equal(await isClean(auto.p.dir), true);
   } finally {
     await auto.p.cleanup();
+  }
+});
+
+test('reconcileClosing never mistakes an earlier closure for the current one', async () => {
+  const c = await closable();
+  try {
+    await c.p.git('commit', '--allow-empty', '-qm', 'feat(core): demo feature\n\nNyitl-Spec: SPEC-001\nNyitl-Round: 1\nNyitl-Iterations: 3');
+    const oldClosure = /** @type {string} */ (await headSha(c.p.dir));
+    await c.p.write('src/three.txt', 'round 2\n');
+    const preCloseHead = /** @type {string} */ (await checkpointCommit(c.p.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 4 pre-close', trailers: { 'Nyitl-Spec': 'SPEC-001', 'Nyitl-Iteration': '4', 'Nyitl-Checkpoint': 'agent' } }));
+    c.state.specs['SPEC-001'].round = 2;
+    c.state.closing = { spec: 'SPEC-001', preCloseHead, iteration: 4 };
+    await c.store.writeState(c.state);
+    await c.p.git('reset', '-q', '--soft', oldClosure);
+    const state = /** @type {any} */ (await c.store.readState());
+    assert.equal(await reconcileClosing({ repo: c.p.dir, store: c.store, config: c.config, state }), 'rolledBack');
+    assert.equal(await headSha(c.p.dir), preCloseHead);
+  } finally {
+    await c.p.cleanup();
+  }
+});
+
+test('a reopened spec closes with the current round only', async () => {
+  const c = await closable();
+  try {
+    c.state.specs['SPEC-001'] = { ...c.state.specs['SPEC-001'], round: 2, roundStart: { iterations: 5, tokens: 1000, costUsd: 1.25 }, iterations: 8, tokens: 1600, costUsd: 2, roundNullUsage: { tokens: 1, costUsd: 3 } };
+    const r = await c.close();
+    assert.equal(r.outcome, 'built');
+    const trailers = await commitTrailers(c.p.dir, /** @type {string} */ (await headSha(c.p.dir)));
+    assert.deepEqual(trailers['Nyitl-Round'], ['2']);
+    assert.deepEqual(trailers['Nyitl-Iterations'], ['3']);
+    assert.deepEqual(trailers['Nyitl-Tokens'], ['600 (partial)']);
+    assert.deepEqual(trailers['Nyitl-Cost-USD'], ['unknown']);
+  } finally {
+    await c.p.cleanup();
+  }
+});
+
+test('preflight never creates .nyitl, and squashBase takes the newest hand commit', async () => {
+  const p = await makeProject({ specs: [specText()], scenario: { iterations: [[]] } });
+  try {
+    assert.equal((await preflightCommitMsg({ repo: p.dir, message: 'feat: x\n' })).ok, true);
+    assert.equal(existsSync(join(p.dir, '.nyitl')), false);
+    const base = /** @type {string} */ (await headSha(p.dir));
+    const step = async (/** @type {string} */ name, /** @type {boolean} */ agent) => {
+      await p.write(`src/${name}.txt`, name);
+      if (agent) await checkpointCommit(p.dir, { message: `chore(nyitl): checkpoint ${name}`, trailers: { 'Nyitl-Checkpoint': 'agent' } });
+      else {
+        await p.git('add', '-A');
+        await p.git('commit', '-qm', `fix: ${name}`);
+      }
+      return headSha(p.dir);
+    };
+    await step('hand1', false);
+    await step('cp1', true);
+    const hand2 = await step('hand2', false);
+    await step('cp2', true);
+    assert.equal(await squashBase(p.dir, base), hand2);
+  } finally {
+    await p.cleanup();
   }
 });

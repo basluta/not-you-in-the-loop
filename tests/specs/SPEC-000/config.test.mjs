@@ -224,12 +224,12 @@ test('strings, nulls, sparse arrays and trailers are checked', async () => {
 test('valid sections resolve as written', async () => {
   const c = await load(`{
     auditor: { adapter: 'agy', model: 'm2', timeout_ms: 5000, options: { model: 'm1', extra: 1 } },
-    commit: { sign: true, trailers: { 'Changelog-IT': 'voce' } },
+    commit: { sign: true, trailers: { 'Changelog-IT': 'entry' } },
     hooks: { onSpecBuilt() {} },
     gates: [{ name: 'lint', run() { return {}; } }],
   }`);
   assert.deepEqual(c.auditor, { adapter: 'agy', model: 'm2', timeout_ms: 5000, options: { model: 'm2', extra: 1 } });
-  assert.deepEqual(c.commit, { sign: true, trailers: { 'Changelog-IT': 'voce' } });
+  assert.deepEqual(c.commit, { sign: true, trailers: { 'Changelog-IT': 'entry' } });
   assert.equal(typeof c.hooks.onSpecBuilt, 'function');
   assert.deepEqual(c.gates.map((/** @type {any} */ g) => g.name), ['lint']);
   const noModel = await load(`{ auditor: { adapter: 'command', options: { argv: ['x'] } }, commit: { sign: false } }`);

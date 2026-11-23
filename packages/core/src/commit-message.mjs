@@ -55,7 +55,7 @@ function usageValue(sum, nulls, iterations) {
 }
 
 /** @param {number} usd */
-const formatUsd = (usd) => String(Number(usd.toFixed(4)));
+const roundUsd = (usd) => Number(usd.toFixed(4));
 
 /**
  * @param {{frontmatter: SpecFrontmatter, configTrailers: Record<string, string>, round: number, iterations: number,
@@ -73,7 +73,7 @@ export function buildClosureMessage({ frontmatter, configTrailers, round, iterat
     `Nyitl-Round: ${round}`,
     `Nyitl-Iterations: ${iterations}`,
     `Nyitl-Tokens: ${usageValue(tokens, nullUsage.tokens, iterations)}`,
-    `Nyitl-Cost-USD: ${usageValue(Number(formatUsd(costUsd)), nullUsage.costUsd, iterations)}`,
+    `Nyitl-Cost-USD: ${usageValue(roundUsd(costUsd), nullUsage.costUsd, iterations)}`,
   ];
   return `${header}\n\n${trailers.join('\n')}\n`;
 }

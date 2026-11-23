@@ -231,5 +231,5 @@ test('spec budgets use integer counts and spec trailers are well formed', () => 
   assert.doesNotThrow(() => parseSpec(specText({ budget: { max_usd: 2.5 } })));
   assert.throws(() => parseSpec(specText({ commit: { trailers: { 'Bad Name': 'x' } } })), fieldError('commit.trailers'));
   assert.throws(() => parseSpec(specText({ commit: { trailers: { Ok: 'a\nForged: b' } } })), fieldError('commit.trailers'));
-  assert.doesNotThrow(() => parseSpec(specText({ commit: { trailers: { 'Changelog-IT': 'voce' } } })));
+  assert.doesNotThrow(() => parseSpec(specText({ commit: { trailers: { 'Changelog-IT': 'entry' } } })));
 });

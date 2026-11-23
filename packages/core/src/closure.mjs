@@ -92,6 +92,27 @@ async function rollBack(repo, preCloseHead) {
 }
 
 /**
+ * Runs pre-commit and checks that it left everything as it found it: exit 0,
+ * the same staged tree (a hook that edits and `git add`s is caught), no
+ * unstaged edits and no new untracked files.
+ * @param {string} repo
+ * @returns {Promise<{ok: boolean, why: string, output: string}>}
+ */
+async function cleanPreCommit(repo) {
+  const before = (await git(repo, ['write-tree'])).stdout.trim();
+  const pre = await hookRun(repo, 'pre-commit');
+  if (pre.code !== 0) return { ok: false, why: 'pre-commit failed', output: pre.output };
+  const after = (await git(repo, ['write-tree'])).stdout.trim();
+  const unstaged = await git(repo, ['diff', '--quiet'], { allowFail: true });
+  const untracked = await git(repo, ['ls-files', '--others', '--exclude-standard', '-z']);
+  if (after !== before || unstaged.code !== 0 || untracked.stdout !== '') {
+    const why = 'pre-commit changed files or left untracked files';
+    return { ok: false, why, output: `${pre.output}${pre.output && !pre.output.endsWith('\n') ? '\n' : ''}${why}` };
+  }
+  return { ok: true, why: '', output: pre.output };
+}
+
+/**
  * Calls `onSpecBuilt`, recording an exception as a receipt warning.
  * @param {ResolvedConfig} config
  * @param {object} ctx
@@ -152,7 +173,7 @@ export async function closeSpec({ repo, store, config, state, spec, iteration, r
   await store.writeState(state);
   await store.clearActiveIteration();
   /** @type {Receipt} */
-  const passing = { ...receipt, verdict: 'pass', checkpoint: preCloseHead };
+  const passing = { ...receipt, verdict: 'pass', checkpoint: preCloseHead, warnings: [...receipt.warnings] };
   await store.writeReceipt(passing);
 
   await mkdir(store.paths.tmp, { recursive: true });
@@ -165,8 +186,6 @@ export async function closeSpec({ repo, store, config, state, spec, iteration, r
    */
   const failWith = async (outcome, details, output) => {
     await rollBack(repo, preCloseHead);
-    state.closing = null;
-    await store.writeState(state);
     /** @type {GateResult[]} */
     const gates = [...passing.gates.map((g) => ({ name: g.name, status: g.status, details: g.details, output: g.outputTail })), { name: 'commit', status: 'fail', details, output }];
     /** @type {Receipt} */
@@ -177,13 +196,17 @@ export async function closeSpec({ repo, store, config, state, spec, iteration, r
       gates: [...passing.gates, { name: 'commit', status: 'fail', details, outputTail: tail(output), usage: null }],
       failureSignature: failureSignature(gates, passing.violations),
     };
+    // The receipt first, then `closing` goes: a crash in between still finds the marker.
     await store.writeReceipt(failed);
+    state.closing = null;
+    await store.writeState(state);
     return { outcome, receipt: failed, output };
   };
 
   try {
     // 2. Squash from the newest commit made by hand (or the base).
-    await git(repo, ['reset', '-q', '--soft', await squashBase(repo, baseSha)]);
+    const base = await squashBase(repo, baseSha);
+    await git(repo, ['reset', '-q', '--soft', base]);
 
     // 3. Only the status line changes in the spec.
     const specFile = join(repo, spec.path);
@@ -192,30 +215,30 @@ export async function closeSpec({ repo, store, config, state, spec, iteration, r
     await git(repo, ['add', '--', spec.path]);
 
     // 4. The project's hooks, explicitly.
-    const pre = await hookRun(repo, 'pre-commit');
-    const unstaged = await git(repo, ['diff', '--quiet'], { allowFail: true });
-    const untracked = await git(repo, ['ls-files', '--others', '--exclude-standard', '-z']);
-    if (pre.code !== 0 || unstaged.code !== 0 || untracked.stdout !== '') {
-      const why = pre.code !== 0 ? 'pre-commit failed' : 'pre-commit changed files or left untracked files';
-      const output = pre.code !== 0 ? pre.output : `${pre.output}${pre.output && !pre.output.endsWith('\n') ? '\n' : ''}${why}`;
-      // Deterministic check: does pre-commit reject the status line alone?
-      await rollBack(repo, preCloseHead);
-      await writeFileAtomic(specFile, rewriteStatusLine(text, 'ready', 'built'));
+    const pre = await cleanPreCommit(repo);
+    if (!pre.ok) {
+      // Deterministic check, on the squash base without the agent's work:
+      // does pre-commit reject the status line alone?
+      await rollBack(repo, base);
+      const baseText = await readFile(specFile, 'utf8');
+      await writeFileAtomic(specFile, rewriteStatusLine(baseText, 'ready', 'built'));
       await git(repo, ['add', '--', spec.path]);
-      const specOnly = await hookRun(repo, 'pre-commit');
-      if (specOnly.code !== 0) return await failWith('fatal', `pre-commit rejects ${spec.path} itself: the agent cannot fix this`, specOnly.output);
-      return await failWith('retry', why, output);
+      const specOnly = await cleanPreCommit(repo);
+      if (!specOnly.ok) return await failWith('fatal', `pre-commit rejects ${spec.path} itself (${specOnly.why}): the agent cannot fix this`, specOnly.output);
+      return await failWith('retry', pre.why, pre.output);
     }
     await writeFile(msgFile, closureMessageFor({ config, spec, specState: state.specs[spec.id] ?? specState }));
     const msg = await hookRun(repo, 'commit-msg', [msgFile]);
     if (msg.code !== 0) return await failWith('fatal', 'commit-msg rejected the closure message', msg.output);
-    const commit = await git(repo, ['commit', '--no-verify', '-q', '--cleanup=verbatim', '-F', msgFile, ...signArgs(config)], { allowFail: true });
+    // Hooks were run explicitly above; the empty hooks path keeps git from running
+    // prepare-commit-msg (which could edit the checked message) and post-commit twice.
+    const commit = await git(repo, ['-c', 'core.hooksPath=/dev/null', 'commit', '--no-verify', '-q', '--cleanup=verbatim', '-F', msgFile, ...signArgs(config)], { allowFail: true });
     if (commit.code !== 0) return await failWith('fatal', 'git commit failed (signing?)', `${commit.stdout}${commit.stderr}`);
     const finalCommit = /** @type {string} */ (await headSha(repo));
 
     // 6. post-commit is informational.
     const post = await hookRun(repo, 'post-commit');
-    if (post.code !== 0) passing.warnings.push(`post-commit exited ${post.code}: ${post.output.trim()}`);
+    if (post.code !== 0) passing.warnings.push(`post-commit exited ${post.code}: ${tail(post.output).trim()}`);
 
     // 7. Receipt, state, onSpecBuilt.
     await finishClosure({ store, config, state, specId: spec.id, receipt: passing, finalCommit });
@@ -237,9 +260,13 @@ export async function reconcileClosing({ repo, store, config, state }) {
   await store.clearActiveIteration();
   const { spec, preCloseHead, iteration } = state.closing;
   const head = await headSha(repo);
-  if (head && head !== preCloseHead) {
+  // A finished commit is new (never an ancestor of preCloseHead, unlike the
+  // squash base) and carries this spec's closure trailers for the current round.
+  const isNew = head !== null && head !== preCloseHead && (await git(repo, ['merge-base', '--is-ancestor', head, preCloseHead], { allowFail: true })).code !== 0;
+  if (head && isNew) {
     const trailers = await commitTrailers(repo, head);
-    if (trailers['Nyitl-Spec']?.includes(spec) && trailers['Nyitl-Iterations']) {
+    const round = String(state.specs[spec]?.round ?? 1);
+    if (trailers['Nyitl-Spec']?.includes(spec) && trailers['Nyitl-Iterations'] && trailers['Nyitl-Round']?.includes(round)) {
       /** @type {Receipt|null} */
       const saved = await readJsonOrNull(join(store.paths.receipts(spec), `${String(iteration).padStart(4, '0')}.json`));
       /** @type {Receipt} */
