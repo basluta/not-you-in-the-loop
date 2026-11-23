@@ -29,9 +29,12 @@ max_bytes=900000
 
 git -C "$root" rev-parse --verify --quiet "$base^{commit}" >/dev/null || { echo "unknown base commit: $base" >&2; exit 2; }
 
-section=$(awk -v t="### $title" '
-  $0 == t { on = 1; print; next }
-  on && (/^### Task / || /^## /) { exit }
+# The title goes through ENVIRON (awk -v would interpret backslashes), and
+# headings inside fenced code blocks do not end the section.
+section=$(TITLE="### $title" awk '
+  $0 == ENVIRON["TITLE"] { on = 1; print; next }
+  on && /^```/ { fence = !fence }
+  on && !fence && (/^### Task / || /^## /) { exit }
   on { print }
 ' "$plan")
 [ -n "$section" ] || { echo "plan section not found: ### $title" >&2; exit 2; }
@@ -69,9 +72,10 @@ prompt="$work/prompt.md"
   echo
   echo "# Diff ($base..HEAD, package-lock.json excluded)"
   echo
-  echo '```diff'
+  # Tags, not a ``` fence: the diff itself may contain fences.
+  echo '<diff>'
   git -C "$root" diff "$base..HEAD" -- . ':(exclude)package-lock.json'
-  echo '```'
+  echo '</diff>'
 } > "$prompt"
 
 size=$(wc -c < "$prompt" | tr -d ' ')
@@ -80,8 +84,11 @@ if [ "$size" -gt "$max_bytes" ]; then
   exit 1
 fi
 
-cd "$work"
+# Optional, machine-specific: where the owner's agy runs behind the aisw
+# account switcher, check the active workspace first, as their shell wrapper
+# does. Its output goes to stderr so it never mixes with the review.
 if command -v aisw >/dev/null 2>&1; then
-  command aisw workspace check --tool antigravity
+  command aisw workspace check --tool antigravity >&2
 fi
+cd "$work"
 command agy -p "$(cat "$prompt")" --model "$model" --output-format text

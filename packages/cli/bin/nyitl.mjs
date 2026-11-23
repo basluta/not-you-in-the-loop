@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { version } from '@nyitl/core';
 
-if (process.argv.includes('--version')) {
+const args = process.argv.slice(2);
+if (args.length === 1 && args[0] === '--version') {
   process.stdout.write(`${version}\n`);
   process.exit(0);
 }

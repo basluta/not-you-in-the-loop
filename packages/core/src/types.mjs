@@ -149,7 +149,7 @@
  * @property {string} spec
  * @property {number} iteration
  * @property {string} preIterHead
- * @property {string|null} branch
+ * @property {string} branch
  * @property {string[]} inProgress
  * @property {Record<string, Record<string, string>>} fingerprints
  * @property {string|null} stateCopy

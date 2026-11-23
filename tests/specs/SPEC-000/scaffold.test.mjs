@@ -15,3 +15,9 @@ test('bin prints the version', () => {
   assert.equal(r.stdout, '0.1.0\n');
   assert.equal(r.status, 0);
 });
+
+test('bin rejects --version mixed with other arguments', () => {
+  const r = spawnSync(process.execPath, ['packages/cli/bin/nyitl.mjs', '--unknown', '--version'], { cwd: root, encoding: 'utf8' });
+  assert.equal(r.status, 1);
+  assert.equal(r.stdout, '');
+});
