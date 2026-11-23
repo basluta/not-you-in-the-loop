@@ -89,10 +89,13 @@ export async function restorePaths(repo, paths, opts = {}) {
 }
 
 /**
- * @param {{repo: string, store: Store, spec: IndexedSpec, config: ResolvedConfig, goalPath: string, changedFiles: ChangedFile[], extraViolations: Violation[]}} args
- * @returns {Promise<{result: GateResult, violations: Violation[], restored: string[], postScopeTree: string}>}
+ * Classifies changed files with the scope rules (global deny, locked, deny,
+ * then outside allow; the first match names the violation). Both sides of a
+ * violating rename are listed for restore; only violating sides are reported.
+ * @param {{repo: string, spec: IndexedSpec, config: ResolvedConfig, goalPath: string, changedFiles: ChangedFile[]}} args
+ * @returns {Promise<{violations: Violation[], restore: string[]}>}
  */
-export async function runScopeGate({ repo, store, spec, config, goalPath, changedFiles, extraViolations }) {
+export async function scopeViolations({ repo, spec, config, goalPath, changedFiles }) {
   const ci = { caseInsensitive: await isCaseInsensitive(repo) };
   const scope = spec.parsed.frontmatter.scope;
   /** @type {[Violation['rule'], string[]][]} */
@@ -106,9 +109,8 @@ export async function runScopeGate({ repo, store, spec, config, goalPath, change
     for (const [rule, patterns] of rules) if (matchAny(patterns, path, ci)) return rule;
     return matchAny(scope.allow, path, ci) ? null : 'outside-allow';
   };
-
   /** @type {Violation[]} */
-  const own = [];
+  const violations = [];
   /** @type {Set<string>} */
   const restore = new Set();
   for (const f of changedFiles) {
@@ -117,29 +119,38 @@ export async function runScopeGate({ repo, store, spec, config, goalPath, change
     for (const p of sides) {
       const rule = ruleFor(p);
       if (rule) {
-        own.push({ path: p, rule });
+        violations.push({ path: p, rule });
         violated = true;
       }
     }
-    // Both sides of a violating rename go back.
     if (violated) for (const p of sides) restore.add(p);
   }
-  const restored = [...restore];
-  await restorePaths(repo, restored);
-  const postScopeTree = await worktreeTree(repo, store.paths.tmp);
+  return { violations, restore: [...restore] };
+}
 
-  const violations = [...extraViolations, ...own];
+/**
+ * @param {Violation[]} violations
+ */
+export const describeViolations = (violations) => violations.map((v) => `${v.path ?? '(repository)'} [${v.rule}]`).join(', ');
+
+/**
+ * @param {{repo: string, store: Store, spec: IndexedSpec, config: ResolvedConfig, goalPath: string, changedFiles: ChangedFile[], extraViolations: Violation[]}} args
+ * @returns {Promise<{result: GateResult, violations: Violation[], restored: string[], postScopeTree: string}>}
+ */
+export async function runScopeGate({ repo, store, spec, config, goalPath, changedFiles, extraViolations }) {
+  const own = await scopeViolations({ repo, spec, config, goalPath, changedFiles });
+  await restorePaths(repo, own.restore);
+  const postScopeTree = await worktreeTree(repo, store.paths.tmp);
+  const violations = [...extraViolations, ...own.violations];
   const failed = violations.length > 0;
   return {
     result: {
       name: 'scope',
       status: failed ? 'fail' : 'pass',
-      details: failed
-        ? `${violations.length} violation(s): ${violations.map((v) => `${v.path ?? '(repository)'} [${v.rule}]`).join(', ')}`
-        : 'every change is inside scope',
+      details: failed ? `${violations.length} violation(s): ${describeViolations(violations)}` : 'every change is inside scope',
     },
     violations,
-    restored,
+    restored: own.restore,
     postScopeTree,
   };
 }
