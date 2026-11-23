@@ -35,7 +35,6 @@ import { newSpecState } from './state-store.mjs';
 
 /** Receipts keep the last 8 KiB of each gate's output. */
 const RECEIPT_TAIL_BYTES = 8192;
-const GATE_ORDER = ['scope', 'builder', 'db', 'test', 'verify-side-effects', 'auditor'];
 
 /**
  * @typedef {object} IterationResult
@@ -47,10 +46,16 @@ const GATE_ORDER = ['scope', 'builder', 'db', 'test', 'verify-side-effects', 'au
  * @property {{tokens: number|null, costUsd: number|null}} usage
  */
 
-/** @param {string} text */
-function tail(text) {
+/**
+ * The last 8 KiB of `text`, starting on a character boundary.
+ * @param {string} text
+ */
+export function tail(text) {
   const buf = Buffer.from(text, 'utf8');
-  return buf.length <= RECEIPT_TAIL_BYTES ? text : buf.subarray(buf.length - RECEIPT_TAIL_BYTES).toString('utf8');
+  if (buf.length <= RECEIPT_TAIL_BYTES) return text;
+  let start = buf.length - RECEIPT_TAIL_BYTES;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++;
+  return buf.subarray(start).toString('utf8');
 }
 
 /**
@@ -74,7 +79,8 @@ const skipped = (name, details) => ({ name, status: 'skip', details });
 function failedGateName(gates) {
   const failed = gates.filter((g) => g.status === 'fail');
   if (failed.length === 0) return null;
-  if (failed[0].name === 'test' && failed.some((g) => g.name === 'verify-side-effects')) return 'verify-side-effects';
+  // Side effects only run after scope, builder and db passed, and outrank test and custom gates.
+  if (failed.some((g) => g.name === 'verify-side-effects')) return 'verify-side-effects';
   return failed[0].name;
 }
 
@@ -85,9 +91,17 @@ function failedGateName(gates) {
  * @returns {{tokens: number|null, costUsd: number|null}}
  */
 function iterationUsage(builder, gates) {
-  const all = [builder, ...gates.map((g) => g.usage).filter((u) => u !== undefined)];
-  const tokens = all.map((u) => totalTokens(/** @type {Usage} */ (u))).filter((v) => v !== null);
-  const costs = all.map((u) => /** @type {Usage} */ (u).costUsd).filter((v) => v !== null);
+  /** @type {Usage[]} */
+  const all = [builder, ...gates.map((g) => g.usage)].filter((u) => u !== null && u !== undefined && typeof u === 'object');
+  /** @param {unknown} v @returns {v is number} */
+  const known = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  const tokens = all.map((u) => totalTokens({
+    inputTokens: known(u.inputTokens) ? u.inputTokens : null,
+    outputTokens: known(u.outputTokens) ? u.outputTokens : null,
+    cacheTokens: known(u.cacheTokens) ? u.cacheTokens : null,
+    costUsd: null,
+  })).filter(known);
+  const costs = all.map((u) => u.costUsd).filter(known);
   return {
     tokens: tokens.length ? tokens.reduce((a, b) => /** @type {number} */ (a) + /** @type {number} */ (b), 0) : null,
     costUsd: costs.length ? costs.reduce((a, b) => /** @type {number} */ (a) + /** @type {number} */ (b), 0) : null,
@@ -227,9 +241,27 @@ export async function runIteration(args) {
     checkpoint,
     warnings,
   });
-  /** @param {string} why */
+  const gateOrder = ['scope', 'builder', 'db', 'test', 'verify-side-effects', ...config.gates.map((g) => g.name), 'auditor'];
+  /**
+   * Adds a skip entry for every gate not run yet, keeping the canonical order.
+   * @param {string} why
+   */
   const fillSkipped = (why) => {
-    for (const name of GATE_ORDER) if (!gates.some((g) => g.name === name)) gates.push(skipped(name, why));
+    const byName = new Map(gates.map((g) => [g.name, g]));
+    const ordered = gateOrder.map((name) => byName.get(name) ?? skipped(name, why));
+    gates.splice(0, gates.length, ...ordered, ...gates.filter((g) => !gateOrder.includes(g.name)));
+  };
+  /** True when a pause (not a timeout) aborted the run. */
+  const pausedNow = () => pause.signal.aborted && !built.timedOut;
+  /**
+   * A pause that arrived during or after a gate: that gate's result (likely an
+   * abort reported as a failure) becomes a skip, and the iteration is paused.
+   * @param {number} keep how many gate entries to keep
+   */
+  const pausedAfter = (keep) => {
+    gates.splice(keep);
+    fillSkipped('skipped: paused');
+    return checkpointAndPersist('paused');
   };
   /** @param {Receipt} receipt @returns {IterationResult} */
   const resultOf = (receipt) => ({
@@ -240,8 +272,9 @@ export async function runIteration(args) {
     preIterTree,
     usage: iterationUsage(built.usage, gates),
   });
-  /** @param {string[]} reasons */
-  const breaker = async (reasons) => {
+  /** @param {string[]} reasons @param {Violation[]} [extra] */
+  const breaker = async (reasons, extra = []) => {
+    violations.push(...extra);
     fillSkipped(`skipped: tamper breaker (${reasons.join(', ')})`);
     warnings.push(`tamper breaker: ${reasons.join(', ')}`);
     const receipt = receiptFor('breaker', null);
@@ -258,23 +291,27 @@ export async function runIteration(args) {
    */
   const checkpointAndPersist = async (verdict) => {
     const label = verdict === 'paused' ? 'wip [paused]' : `fail [${failedGateName(gates) ?? 'unknown'}]`;
-    return pause.critical(async () => {
-      const sha = await checkpointCommit(repo, {
+    const sha = await pause.critical(async () => {
+      const commit = await checkpointCommit(repo, {
         message: `chore(nyitl): checkpoint ${spec.id} iter ${iteration} ${label}`,
         trailers: { 'Nyitl-Spec': spec.id, 'Nyitl-Iteration': String(iteration), 'Nyitl-Checkpoint': 'agent' },
       });
-      await updateRef(repo, `refs/nyitl/checkpoints/${spec.id}/iter-${iteration}`, sha ?? /** @type {string} */ (await headSha(repo)));
-      const receipt = receiptFor(verdict, sha);
-      await callHook('afterGates', ctx, receipt);
+      await updateRef(repo, `refs/nyitl/checkpoints/${spec.id}/iter-${iteration}`, commit ?? /** @type {string} */ (await headSha(repo)));
+      return commit;
+    });
+    const receipt = receiptFor(verdict, sha);
+    // The hook runs outside the critical section, so a pause can still reach it.
+    await callHook('afterGates', ctx, receipt);
+    await pause.critical(async () => {
       await store.writeReceipt(receipt);
       await store.clearActiveIteration();
-      return resultOf(receipt);
     });
+    return resultOf(receipt);
   };
 
   // 4. Tamper detection; a breaker stops before any gate.
   const tamper = await checkTamper({ repo, store, config, snapshot });
-  if (tamper.breaker) return breaker(tamper.reasons);
+  if (tamper.breaker) return breaker(tamper.reasons, tamper.violations);
 
   // 5. The iteration diff, with a temporary index.
   const worktree = await tempIndexDiff(repo, store.paths.tmp);
@@ -289,21 +326,23 @@ export async function runIteration(args) {
   postScopeTree = scope.postScopeTree;
   let failed = scope.result.status === 'fail';
 
-  if (paused) {
-    fillSkipped('skipped: paused');
-    return checkpointAndPersist('paused');
-  }
+  if (paused || pausedNow()) return pausedAfter(gates.length);
 
   // 6.2 Builder.
+  const builderOutput = [built.stdoutTail, built.stderrTail].filter(Boolean).join('\n');
   if (failed) gates.push(skipped('builder', 'skipped after an earlier failure'));
-  else if (built.timedOut) gates.push({ name: 'builder', status: 'fail', details: `the builder timed out after ${budget.iteration_timeout_ms} ms`, output: built.stderrTail || built.stdoutTail, exitCode: null });
-  else if (built.exitCode !== 0) gates.push({ name: 'builder', status: 'fail', details: `the builder exited with code ${built.exitCode}`, output: built.stderrTail || built.stdoutTail, exitCode: built.exitCode });
+  else if (built.timedOut) gates.push({ name: 'builder', status: 'fail', details: `the builder timed out after ${budget.iteration_timeout_ms} ms`, output: builderOutput, exitCode: null });
+  else if (built.exitCode !== 0) gates.push({ name: 'builder', status: 'fail', details: `the builder exited with code ${built.exitCode}`, output: builderOutput, exitCode: built.exitCode });
   else gates.push({ name: 'builder', status: 'pass', details: 'the builder exited cleanly' });
   failed = failed || gates[gates.length - 1].status === 'fail';
 
   // 6.3 DB (stub until SPEC-003).
   if (failed) gates.push(skipped('db', 'skipped after an earlier failure'));
-  else gates.push(await runGate(dbGate, ctx));
+  else {
+    const kept = gates.length;
+    gates.push(await runGate(dbGate, ctx));
+    if (pausedNow()) return pausedAfter(kept);
+  }
   failed = failed || gates[gates.length - 1].status === 'fail';
 
   // 6.4 Test and typecheck, then 6.5 their side effects, which always run once verify started.
@@ -319,10 +358,7 @@ export async function runIteration(args) {
     gates.push(effects.result);
     violations.push(...effects.violations);
     if (effects.breaker) return breaker(effects.breakerReasons);
-    if (paused) {
-      fillSkipped('skipped: paused');
-      return checkpointAndPersist('paused');
-    }
+    if (paused || pausedNow()) return pausedAfter(gates.length);
     failed = failed || effects.result.status === 'fail';
   }
 
@@ -331,22 +367,31 @@ export async function runIteration(args) {
     if (failed) {
       for (const g of config.gates) gates.push(skipped(g.name, 'skipped after an earlier failure'));
     } else {
+      const kept = gates.length;
       const custom = await runCustomGates(config.gates, ctx);
       gates.push(...custom);
       failed = custom.some((g) => g.status === 'fail');
       const effects = await runSideEffectsGate({ repo, store, config, spec, goalPath, snapshot, postScopeTree });
-      gates.push(effects.result);
       violations.push(...effects.violations);
       if (effects.breaker) return breaker(effects.breakerReasons);
-      failed = failed || effects.result.status === 'fail';
+      if (effects.result.status === 'fail') {
+        // One entry per gate: a failure after the custom gates replaces the earlier pass.
+        const at = gates.findIndex((g) => g.name === 'verify-side-effects');
+        gates[at] = { ...effects.result, details: `after the custom gates: ${effects.result.details}` };
+        failed = true;
+      }
+      if (pausedNow()) return pausedAfter(kept);
     }
   }
 
   // 6.7 Auditor, only on a tree that passed every integrity check.
   if (failed) gates.push(skipped('auditor', 'skipped after an earlier failure'));
-  else gates.push(await runGate(auditorGate, ctx));
+  else {
+    const kept = gates.length;
+    gates.push(await runGate(auditorGate, ctx));
+    if (pausedNow()) return pausedAfter(kept);
+  }
   failed = failed || gates[gates.length - 1].status === 'fail';
-  fillSkipped('skipped after an earlier failure');
 
   if (!failed) {
     // The closure owns the checkpoint and the receipt of a passing iteration.

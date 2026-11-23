@@ -2,11 +2,7 @@
 // but never interrupts a critical section (commits, receipt and state writes).
 
 /**
- * @typedef {object} PauseController
- * @property {boolean} requested
- * @property {() => void} request
- * @property {AbortSignal} signal
- * @property {<T>(fn: () => Promise<T>) => Promise<T>} critical
+ * @typedef {{readonly requested: boolean, request: () => void, readonly signal: AbortSignal, critical: <T>(fn: () => Promise<T>) => Promise<T>}} PauseController
  */
 
 /** @returns {PauseController} */

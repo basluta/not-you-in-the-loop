@@ -11,6 +11,7 @@ import { writeFileAtomic, readJsonOrNull } from './fs-atomic.mjs';
 import { failureSignature } from './signature.mjs';
 import { git, headSha, isClean, checkpointCommit, updateRef, commitTrailers, commitsBetween, hookRun } from './git.mjs';
 import { newSpecState } from './state-store.mjs';
+import { tail } from './loop-engine.mjs';
 
 /** @typedef {import('./types.mjs').ResolvedConfig} ResolvedConfig */
 /** @typedef {import('./types.mjs').State} State */
@@ -19,13 +20,6 @@ import { newSpecState } from './state-store.mjs';
 /** @typedef {import('./types.mjs').GateResult} GateResult */
 /** @typedef {import('./state-store.mjs').Store} Store */
 
-const RECEIPT_TAIL_BYTES = 8192;
-
-/** @param {string} text */
-const tail = (text) => {
-  const buf = Buffer.from(text, 'utf8');
-  return buf.length <= RECEIPT_TAIL_BYTES ? text : buf.subarray(buf.length - RECEIPT_TAIL_BYTES).toString('utf8');
-};
 
 /**
  * Commit flags for `commit.sign`: 'auto' follows the user's git config.

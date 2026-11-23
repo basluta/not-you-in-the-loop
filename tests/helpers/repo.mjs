@@ -101,6 +101,20 @@ export const FAKE_BUILDER = fileURLToPath(new URL('./fake-builder.mjs', import.m
  */
 export async function makeProject({ specs, goal, config = {}, scenario, files = {} }) {
   const scenarioDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-scenario-')));
+  try {
+    return await buildProject(scenarioDir, { specs, goal, config, scenario, files });
+  } catch (e) {
+    await rm(scenarioDir, { recursive: true, force: true });
+    throw e;
+  }
+}
+
+/**
+ * @param {string} scenarioDir
+ * @param {{specs: string[], goal?: {id: string, specs: string[], budget?: object, title?: string}, config: Record<string, unknown>, scenario: object, files: Record<string, string|Buffer>}} opts
+ * @returns {Promise<TestProject>}
+ */
+async function buildProject(scenarioDir, { specs, goal, config, scenario, files }) {
   const scenarioPath = join(scenarioDir, 'scenario.json');
   await writeFile(scenarioPath, JSON.stringify(scenario));
   /** @type {Record<string, string|Buffer>} */

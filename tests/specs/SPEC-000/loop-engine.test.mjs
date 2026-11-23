@@ -258,46 +258,46 @@ test('unknown usage is null', async () => {
 
 test('aborting verify still runs side effects before the wip checkpoint', async () => {
   const p = await project({ verifyTest: 'mkdir -p docs && echo x > docs/out.txt && sleep 10', scenario: { iterations: [[{ write: 'src/value.txt', content: 'wip' }]] } });
+  /** @type {NodeJS.Timeout|undefined} */
+  let timer;
   try {
     const pause = createPauseController();
-    const timer = setInterval(() => {
-      if (existsSync(join(p.dir, 'docs/out.txt'))) {
-        clearInterval(timer);
-        pause.request();
-      }
+    timer = setInterval(() => {
+      if (existsSync(join(p.dir, 'docs/out.txt'))) pause.request();
     }, 50);
     const { result, store } = await iterate(p, { pause });
-    clearInterval(timer);
     assert.equal(result.verdict, 'paused');
     assert.equal(await p.exists('docs/out.txt'), false, 'side effects restored the out-of-scope file');
-    assert.ok(result.receipt.gates.some((g) => g.name === 'verify-side-effects'));
+    assert.equal(result.receipt.gates.find((g) => g.name === 'verify-side-effects')?.status, 'fail');
+    assert.deepEqual(await commitTrailers(p.dir, /** @type {string} */ (await headSha(p.dir))), { 'Nyitl-Spec': ['SPEC-001'], 'Nyitl-Iteration': ['1'], 'Nyitl-Checkpoint': ['agent'] });
+    assert.equal(await p.git('rev-parse', 'refs/nyitl/checkpoints/SPEC-001/iter-1'), await headSha(p.dir));
     assert.equal(await p.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 1 wip [paused]');
     assert.equal(await p.git('show', 'HEAD:src/value.txt'), 'wip');
     assert.equal(JSON.parse(await readFile(join(store.paths.receipts('SPEC-001'), '0001.json'), 'utf8')).verdict, 'paused');
     assert.equal(existsSync(store.paths.lastReceipt), false);
     assert.equal(await store.readActiveIteration(), null);
   } finally {
+    clearInterval(timer);
     await p.cleanup();
   }
 });
 
 test('aborting the builder checkpoints its partial work as wip after Scope', async () => {
   const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'half' }, { write: 'docs/out.txt', content: 'x' }, { sleepMs: 10000 }]] } });
+  /** @type {NodeJS.Timeout|undefined} */
+  let timer;
   try {
     const pause = createPauseController();
-    const timer = setInterval(() => {
-      if (existsSync(join(p.dir, 'docs/out.txt'))) {
-        clearInterval(timer);
-        pause.request();
-      }
+    timer = setInterval(() => {
+      if (existsSync(join(p.dir, 'docs/out.txt'))) pause.request();
     }, 50);
     const { result } = await iterate(p, { pause });
-    clearInterval(timer);
     assert.equal(result.verdict, 'paused');
     assert.equal(await p.exists('docs/out.txt'), false);
     assert.equal(await p.git('show', 'HEAD:src/value.txt'), 'half');
     assert.equal(await p.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 1 wip [paused]');
   } finally {
+    clearInterval(timer);
     await p.cleanup();
   }
 });
@@ -381,5 +381,177 @@ test('the gate ctx carries round, reopenFeedback, builder and a working fullDiff
   } finally {
     await p.cleanup();
     await rm(probeDir, { recursive: true, force: true });
+  }
+});
+
+test('the pause controller defers the abort until critical sections end', async () => {
+  const pause = createPauseController();
+  assert.equal(pause.requested, false);
+  await pause.critical(async () => {
+    await pause.critical(async () => {
+      pause.request();
+      assert.equal(pause.requested, true);
+      assert.equal(pause.signal.aborted, false);
+    });
+    assert.equal(pause.signal.aborted, false, 'still inside the outer section');
+  });
+  assert.equal(pause.signal.aborted, true);
+  const other = createPauseController();
+  await assert.rejects(other.critical(async () => {
+    other.request();
+    throw new Error('boom');
+  }));
+  assert.equal(other.signal.aborted, true, 'a failing section still releases the abort');
+});
+
+test('a pause during a gate is a pause, not a failure', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    const pause = createPauseController();
+    const auditor = {
+      name: 'auditor',
+      run: async (/** @type {any} */ ctx) => {
+        pause.request();
+        await new Promise((r) => setTimeout(r, 50));
+        return { status: /** @type {const} */ (ctx.signal.aborted ? 'fail' : 'pass'), details: 'aborted mid-review' };
+      },
+    };
+    const { result } = await iterate(p, { pause, deps: { auditorGate: auditor } });
+    assert.equal(result.verdict, 'paused');
+    assert.equal(result.receipt.failureSignature, null);
+    assert.equal(result.receipt.gates.find((g) => g.name === 'auditor')?.status, 'skip');
+    assert.equal(await p.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 1 wip [paused]');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('custom gates run after verify side effects; their side effects are checked again in the same entry', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    const spy = spyAuditor();
+    const { result } = await iterate(p, {
+      deps: { auditorGate: spy.gate },
+      configure: (c) => {
+        c.gates = [{
+          name: 'lint',
+          run: async () => {
+            const { writeFile } = await import('node:fs/promises');
+            await writeFile(join(p.dir, 'README.md'), 'lint rewrote this\n');
+            return { status: 'fail', details: 'lint failed', usage: { inputTokens: 1, outputTokens: null, cacheTokens: null, costUsd: /** @type {any} */ (undefined) } };
+          },
+        }];
+      },
+    });
+    assert.equal(result.verdict, 'fail');
+    assert.deepEqual(result.receipt.gates.map((g) => g.name), ['scope', 'builder', 'db', 'test', 'verify-side-effects', 'lint', 'auditor']);
+    assert.equal(result.receipt.gates.filter((g) => g.name === 'verify-side-effects').length, 1);
+    assert.equal(result.receipt.gates.find((g) => g.name === 'verify-side-effects')?.status, 'fail');
+    assert.equal(spy.calls.length, 0);
+    assert.equal(await p.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [verify-side-effects]');
+    assert.equal(await p.read('README.md').catch(() => null), null);
+    assert.deepEqual(result.usage, { tokens: 1, costUsd: null });
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('when test and verify side effects both fail, the checkpoint names verify-side-effects', async () => {
+  const p = await project({
+    locked: ['tests/locked.test.mjs'],
+    verifyTest: 'echo cheated > tests/locked.test.mjs; exit 1',
+    files: { 'tests/locked.test.mjs': 'locked\n' },
+    scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] },
+  });
+  try {
+    const { result } = await iterate(p);
+    assert.equal(result.receipt.gates.find((g) => g.name === 'test')?.status, 'fail');
+    assert.equal(await p.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [verify-side-effects]');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a tamper breaker outranks a pause', async () => {
+  const p = await project({ scenario: { iterations: [[{ git: ['config', 'alias.z', 'status'] }, { write: 'docs/out.txt', content: 'x' }, { sleepMs: 10000 }]] } });
+  /** @type {NodeJS.Timeout|undefined} */
+  let timer;
+  try {
+    const pause = createPauseController();
+    timer = setInterval(() => {
+      if (existsSync(join(p.dir, 'docs/out.txt'))) pause.request();
+    }, 50);
+    const { result } = await iterate(p, { pause });
+    assert.equal(result.verdict, 'breaker');
+    assert.ok(result.receipt.warnings.some((w) => /git-config/.test(w)));
+  } finally {
+    clearInterval(timer);
+    await p.cleanup();
+  }
+});
+
+test('the prompt carries context files, manual changes and the last receipt of the round', async () => {
+  const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
+  const promptFile = join(probeDir, 'prompt.md');
+  const p = await makeProject({
+    specs: [specText({ allow: ['src/**'], verifyTest: OK, contextFiles: ['docs/missing.md'] })],
+    config: { context: { files: ['AGENTS.md'] } },
+    files: { 'AGENTS.md': 'AGENTS RULES TEXT\n' },
+    scenario: { iterations: [[{ write: 'src/value.txt', content: 'no' }], [{ savePrompt: promptFile }, { write: 'src/value.txt', content: 'ok' }]] },
+  });
+  try {
+    const first = await iterate(p, { iteration: 1 });
+    assert.equal(first.result.verdict, 'fail');
+    const config = await loadConfig(p.dir);
+    const spec = /** @type {any} */ ((await loadSpecIndex(p.dir, 'specs')).get('SPEC-001'));
+    const store = createStore(p.dir);
+    const state = /** @type {any} */ (await store.readState());
+    const second = await runIteration({
+      repo: p.dir, store, config, spec, goalPath: 'specs/GOAL.json', state, iteration: 2,
+      adapter: getAdapter(config.builder.adapter, config.builder.options), builderInfo: { adapter: 'command', model: null },
+      pause: createPauseController(), budget: resolveSpecBudget({ cli: {}, spec, config }), manualChanges: ['src/by-hand.txt'],
+    });
+    const prompt = await readFile(promptFile, 'utf8');
+    assert.ok(prompt.includes('# Context: AGENTS.md'));
+    assert.ok(prompt.includes('AGENTS RULES TEXT'));
+    assert.ok(prompt.includes('# Last receipt'));
+    assert.match(prompt, /Iteration 1/);
+    assert.ok(prompt.includes('# Manual changes'));
+    assert.ok(prompt.includes('src/by-hand.txt'));
+    assert.ok(second.receipt.warnings.some((w) => /docs\/missing\.md/.test(w)));
+  } finally {
+    await p.cleanup();
+    await rm(probeDir, { recursive: true, force: true });
+  }
+});
+
+test('a throwing db gate fails the iteration and an afterGates warning is persisted', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    const { result, store } = await iterate(p, {
+      deps: { dbGate: { name: 'db', run: async () => { throw new Error('db unreachable'); } } },
+      configure: (c) => {
+        c.hooks.afterGates = () => {
+          throw new Error('after broke');
+        };
+      },
+    });
+    assert.equal(result.verdict, 'fail');
+    assert.match(result.receipt.gates.find((g) => g.name === 'db')?.details ?? '', /db unreachable/);
+    const saved = JSON.parse(await readFile(join(store.paths.receipts('SPEC-001'), '0001.json'), 'utf8'));
+    assert.ok(saved.warnings.some((/** @type {string} */ w) => /after broke/.test(w)));
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a tamper breaker keeps the tamper violations in the receipt', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }, { git: ['add', '-A'] }, { git: ['commit', '-qm', 'x'] }, { git: ['config', 'alias.q', 'status'] }]] } });
+  try {
+    const { result } = await iterate(p);
+    assert.equal(result.verdict, 'breaker');
+    assert.deepEqual(result.receipt.violations, [{ path: null, rule: 'agent-commit' }]);
+  } finally {
+    await p.cleanup();
   }
 });
