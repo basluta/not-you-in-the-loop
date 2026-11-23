@@ -161,7 +161,9 @@ function parseNameStatus(out) {
       files.push({ status: 'R', path: t[i + 2], oldPath: t[i + 1] });
       i += 3;
     } else {
-      files.push({ status: /** @type {ChangedFile['status']} */ (code === 'U' ? 'M' : code), path: t[i + 1] });
+      /** @type {ChangedFile['status']} */
+      const status = code === 'A' || code === 'D' || code === 'T' ? code : 'M';
+      files.push({ status, path: t[i + 1] });
       i += 2;
     }
   }
@@ -177,11 +179,13 @@ function parseNumstat(out) {
   let insertions = 0;
   let deletions = 0;
   for (let i = 0; i < t.length && t[i] !== ''; ) {
-    const [ins, del, path] = t[i].split('\t');
+    const parts = t[i].split('\t');
+    const [ins, del] = parts;
     insertions += ins === '-' ? 0 : Number(ins);
     deletions += del === '-' ? 0 : Number(del);
-    // A rename record is `ins\tdel\t\0old\0new\0`: the path field is empty.
-    i += path === '' ? 3 : 1;
+    // A rename record is `ins\tdel\t\0old\0new\0`: exactly three fields, the last empty.
+    // A file name may itself start with a tab, which adds fields.
+    i += parts.length === 3 && parts[2] === '' ? 3 : 1;
   }
   return { insertions, deletions };
 }
@@ -196,8 +200,9 @@ function parseNumstat(out) {
  * @returns {Promise<T>}
  */
 async function withWorktreeIndex(repo, tmpDir, fn) {
-  await mkdir(tmpDir, { recursive: true });
-  const index = join(tmpDir, `index-${randomBytes(6).toString('hex')}`);
+  const dir = resolve(tmpDir);
+  await mkdir(dir, { recursive: true });
+  const index = join(dir, `index-${randomBytes(6).toString('hex')}`);
   const env = { GIT_INDEX_FILE: index };
   try {
     await git(repo, ['read-tree', 'HEAD'], { env });
@@ -253,7 +258,12 @@ export async function treeDiff(repo, treeA, treeB) {
  * @param {string} tmpDir
  */
 export function fullDiff(repo, baseSha, tmpDir) {
-  return withWorktreeIndex(repo, tmpDir, async (env) => (await git(repo, ['diff', '--cached', baseSha], { env })).stdout);
+  // A plain unified patch, whatever the user's diff configuration says.
+  const args = [
+    '-c', 'color.ui=false', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false',
+    'diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', baseSha,
+  ];
+  return withWorktreeIndex(repo, tmpDir, async (env) => (await git(repo, args, { env: { ...env, GIT_EXTERNAL_DIFF: undefined } })).stdout);
 }
 
 /**
@@ -267,9 +277,11 @@ export async function checkpointCommit(repo, { message, trailers }) {
   await git(repo, ['add', '-A']);
   const staged = await git(repo, ['diff', '--cached', '--quiet'], { allowFail: true });
   if (staged.code === 0) return null;
+  if (staged.code !== 1) throw new GitError(`git diff --cached --quiet failed: ${staged.stderr.trim()}`, staged.code, staged.stderr);
   const lines = Object.entries(trailers).map(([k, v]) => `${k}: ${v}`);
   const text = lines.length ? `${message}\n\n${lines.join('\n')}\n` : `${message}\n`;
-  await git(repo, ['-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-q', '--cleanup=verbatim', '-F', '-'], { input: text });
+  // --no-verify skips pre-commit and commit-msg only; the empty hooks path skips the rest.
+  await git(repo, ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', 'commit', '--no-verify', '-q', '--cleanup=verbatim', '-F', '-'], { input: text });
   return /** @type {string} */ (await headSha(repo));
 }
 
@@ -292,8 +304,8 @@ export async function commitTrailers(repo, sha) {
   const r = await git(repo, ['log', '-1', '--format=%(trailers:only,unfold)', sha]);
   /** @type {Record<string, string[]>} */
   const out = {};
-  for (const line of r.stdout.split('\n')) {
-    const m = /^([^:\s]+):\s?(.*)$/.exec(line);
+  for (const line of r.stdout.split(/\r?\n/)) {
+    const m = /^([^:\s]+):\s?(.*?)\r?$/.exec(line);
     if (m) (out[m[1]] ??= []).push(m[2]);
   }
   return out;

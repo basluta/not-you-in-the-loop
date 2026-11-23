@@ -5,6 +5,7 @@ import { createWriteStream } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+/** @typedef {import('node:fs').WriteStream} WriteStream */
 
 const DEFAULT_TAIL_BYTES = 65536;
 const STDOUT_FILE_CAP = 16 * 1024 * 1024;
@@ -42,6 +43,12 @@ class Tail {
 
   /** @param {Buffer} chunk */
   push(chunk) {
+    if (this.max <= 0) return;
+    if (chunk.length >= this.max) {
+      this.chunks = [Buffer.from(chunk.subarray(chunk.length - this.max))];
+      this.size = this.max;
+      return;
+    }
     this.chunks.push(chunk);
     this.size += chunk.length;
     while (this.size - this.chunks[0].length >= this.max) {
@@ -50,6 +57,7 @@ class Tail {
   }
 
   toString() {
+    if (this.chunks.length === 0) return '';
     const all = Buffer.concat(this.chunks);
     return all.subarray(Math.max(0, all.length - this.max)).toString('utf8');
   }
@@ -91,6 +99,21 @@ async function killGroup(pid) {
 }
 
 /**
+ * Ends a write stream and waits for it, even if it already failed.
+ * @param {WriteStream} f
+ * @returns {Promise<void>}
+ */
+function closeStream(f) {
+  if (f.destroyed || f.errored) return Promise.resolve();
+  return new Promise((resolve) => {
+    f.once('finish', () => resolve());
+    f.once('close', () => resolve());
+    f.once('error', () => resolve());
+    f.end();
+  });
+}
+
+/**
  * Runs `argv` (no shell) in its own process group. Only the last `tailBytes`
  * of each stream are kept in memory; with `stdoutFile`, stdout is also
  * streamed to that file (up to 16 MiB). On timeout or abort, and after the
@@ -104,12 +127,16 @@ export async function runProcess(argv, opts) {
   const { cwd, env = {}, input, timeoutMs, signal, tailBytes = DEFAULT_TAIL_BYTES, stdoutFile } = opts;
   if (signal?.aborted) return { exitCode: null, signal: null, timedOut: false, aborted: true, stdoutTail: '', stderrTail: '' };
 
-  /** @type {import('node:fs').WriteStream|null} */
+  /** @type {WriteStream|null} */
   let file = null;
   let fileBytes = 0;
   if (stdoutFile) {
     await mkdir(dirname(stdoutFile), { recursive: true });
-    file = createWriteStream(stdoutFile);
+    if (signal?.aborted) return { exitCode: null, signal: null, timedOut: false, aborted: true, stdoutTail: '', stderrTail: '' };
+    const f = createWriteStream(stdoutFile);
+    // A broken stdout file only loses the full copy; the run goes on.
+    f.on('error', () => {});
+    file = f;
   }
 
   const out = new Tail(tailBytes);
@@ -132,7 +159,7 @@ export async function runProcess(argv, opts) {
 
   child.stdout.on('data', (/** @type {Buffer} */ chunk) => {
     out.push(chunk);
-    if (file && fileBytes < STDOUT_FILE_CAP) {
+    if (file && !file.destroyed && !file.errored && fileBytes < STDOUT_FILE_CAP) {
       const room = STDOUT_FILE_CAP - fileBytes;
       const part = chunk.length > room ? chunk.subarray(0, room) : chunk;
       fileBytes += part.length;
@@ -146,16 +173,20 @@ export async function runProcess(argv, opts) {
 
   /** @type {NodeJS.Timeout|undefined} */
   let timer;
+  const onAbort = () => {
+    if (timedOut) return;
+    aborted = true;
+    clearTimeout(timer);
+    void kill();
+  };
   if (timeoutMs !== undefined && timeoutMs > 0) {
     timer = setTimeout(() => {
+      if (aborted) return;
       timedOut = true;
+      signal?.removeEventListener('abort', onAbort);
       void kill();
     }, timeoutMs);
   }
-  const onAbort = () => {
-    aborted = true;
-    void kill();
-  };
   signal?.addEventListener('abort', onAbort, { once: true });
 
   /** @type {{code: number|null, sig: string|null, spawnError: Error|null}} */
@@ -167,7 +198,7 @@ export async function runProcess(argv, opts) {
   signal?.removeEventListener('abort', onAbort);
 
   if (ended.spawnError) {
-    file?.end();
+    if (file) await closeStream(file);
     return {
       exitCode: 127,
       signal: null,
@@ -186,15 +217,21 @@ export async function runProcess(argv, opts) {
     if (child.stdout.closed && child.stderr.closed) resolve(undefined);
     else child.once('close', () => resolve(undefined));
   });
-  const grace = sleep(CLOSE_GRACE_MS).then(() => {
-    child.stdout.destroy();
-    child.stderr.destroy();
+  /** @type {NodeJS.Timeout|undefined} */
+  let graceTimer;
+  const grace = new Promise((resolve) => {
+    graceTimer = setTimeout(() => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve(undefined);
+    }, CLOSE_GRACE_MS);
   });
-  await Promise.race([closed, grace]);
-  if (file) {
-    const f = file;
-    await new Promise((resolve) => f.end(resolve));
+  try {
+    await Promise.race([closed, grace]);
+  } finally {
+    clearTimeout(graceTimer);
   }
+  if (file) await closeStream(file);
 
   return {
     exitCode: timedOut || aborted ? null : ended.code,

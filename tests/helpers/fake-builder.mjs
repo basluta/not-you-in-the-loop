@@ -54,6 +54,7 @@ for (const step of steps) {
   } else if ('spawnChild' in step) {
     // Same process group, outliving the builder unless the harness kills it.
     const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+    ensureDir(step.spawnChild);
     writeFileSync(step.spawnChild, String(child.pid));
     child.unref();
   } else if ('savePrompt' in step) {

@@ -20,10 +20,17 @@ async function inTempDir(fn) {
   }
 }
 
-/** @param {string} file */
+/**
+ * Waits until `file` holds a positive pid and returns it.
+ * @param {string} file
+ */
 async function waitForFile(file) {
-  for (let i = 0; i < 200 && !existsSync(file); i++) await sleep(25);
-  return Number(await readFile(file, 'utf8'));
+  for (let i = 0; i < 400; i++) {
+    const text = existsSync(file) ? await readFile(file, 'utf8') : '';
+    if (/^\d+$/.test(text) && Number(text) > 0) return Number(text);
+    await sleep(25);
+  }
+  throw new assert.AssertionError({ message: `no pid written to ${file}` });
 }
 
 /**
@@ -78,11 +85,13 @@ test('abort signal stops the group', async () => {
   await inTempDir(async (cwd) => {
     const pidFile = join(cwd, 'grand.pid');
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 1500);
-    const r = await runProcess([node, '-e', familyScript(pidFile, false)], { cwd, signal: ac.signal });
+    const running = runProcess([node, '-e', familyScript(pidFile, false)], { cwd, signal: ac.signal });
+    const grandchild = await waitForFile(pidFile);
+    ac.abort();
+    const r = await running;
     assert.equal(r.aborted, true);
     assert.equal(r.timedOut, false);
-    assert.equal(isPidAlive(await waitForFile(pidFile)), false);
+    assert.equal(isPidAlive(grandchild), false);
     const pre = new AbortController();
     pre.abort();
     const never = await runProcess([node, '-e', "require('node:fs').writeFileSync('ran', '')"], { cwd, signal: pre.signal });
@@ -141,5 +150,53 @@ test('GIT_TERMINAL_PROMPT=0 reaches children', async () => {
   await inTempDir(async (cwd) => {
     const r = await runProcess([node, '-e', 'process.stdout.write(String(process.env.GIT_TERMINAL_PROMPT) + process.env.EXTRA)'], { cwd, env: { GIT_TERMINAL_PROMPT: '1', EXTRA: '!' } });
     assert.equal(r.stdoutTail, '0!');
+  });
+});
+
+test('stdoutFile is capped at 16 MiB and a broken stdoutFile does not crash', async () => {
+  await inTempDir(async (cwd) => {
+    const file = join(cwd, 'cap.txt');
+    const r = await runProcess([node, '-e', "const b = Buffer.alloc(1024 * 1024, 99); for (let i = 0; i < 17; i++) process.stdout.write(b)"], { cwd, stdoutFile: file });
+    assert.equal(r.exitCode, 0);
+    assert.equal((await stat(file)).size, 16 * 1024 * 1024);
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(join(cwd, 'is-a-dir'));
+    const broken = await runProcess([node, '-e', "process.stdout.write('hi')"], { cwd, stdoutFile: join(cwd, 'is-a-dir') });
+    assert.equal(broken.exitCode, 0);
+    assert.equal(broken.stdoutTail, 'hi');
+  });
+});
+
+test('tailBytes 0 keeps nothing and does not crash', async () => {
+  await inTempDir(async (cwd) => {
+    const r = await runProcess([node, '-e', "process.stdout.write('abc'); process.stderr.write('def')"], { cwd, tailBytes: 0 });
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.stdoutTail, '');
+    assert.equal(r.stderrTail, '');
+  });
+});
+
+test('timeout and abort are exclusive', async () => {
+  await inTempDir(async (cwd) => {
+    const pidFile = join(cwd, 'grand.pid');
+    const ac = new AbortController();
+    // The parent traps SIGTERM too, so the timeout fires during the kill grace period.
+    const script = `process.on('SIGTERM', () => {}); ${familyScript(pidFile, true)}`;
+    const running = runProcess([node, '-e', script], { cwd, signal: ac.signal, timeoutMs: 3000 });
+    await waitForFile(pidFile);
+    ac.abort();
+    const r = await running;
+    assert.equal(r.aborted, true);
+    assert.equal(r.timedOut, false);
+  });
+});
+
+test('a finished run does not keep the event loop busy', async () => {
+  await inTempDir(async (cwd) => {
+    const started = Date.now();
+    const script = `import('${new URL('../../../packages/core/src/process.mjs', import.meta.url).href}').then(m => m.runProcess([process.execPath, '-e', ''], { cwd: process.cwd() }))`;
+    const r = await runProcess([node, '-e', script], { cwd });
+    assert.equal(r.exitCode, 0);
+    assert.ok(Date.now() - started < 1800, 'no 2 s grace timer left behind');
   });
 });

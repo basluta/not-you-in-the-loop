@@ -4,7 +4,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtemp, realpath, writeFile, readFile, mkdir, rm, access } from 'node:fs/promises';
-import { writeFileSync, mkdtempSync } from 'node:fs';
+import { writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 
@@ -13,6 +13,7 @@ const run = promisify(execFile);
 const isolation = mkdtempSync(join(tmpdir(), 'nyitl-gitconfig-'));
 const emptyConfig = join(isolation, 'gitconfig');
 writeFileSync(emptyConfig, '');
+process.once('exit', () => rmSync(isolation, { recursive: true, force: true }));
 process.env.GIT_CONFIG_GLOBAL = emptyConfig;
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 process.env.GIT_TERMINAL_PROMPT = '0';

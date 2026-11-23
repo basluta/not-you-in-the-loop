@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, writeFile, chmod } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile, chmod, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeRepo, TEST_USER, TEST_EMAIL } from '../../helpers/repo.mjs';
@@ -227,6 +227,94 @@ test('authorIdent is null without identity', async () => {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
     Object.assign(process.env, saved);
     await bare.cleanup();
+    await repo.cleanup();
+  }
+});
+
+test('checkpoints skip every hook and signing, and commitsBetween is newest first', async () => {
+  const repo = await makeRepo({ files: { 'a.txt': 'a\n' } });
+  try {
+    await installHook(repo, 'prepare-commit-msg', 'exit 1');
+    await installHook(repo, 'post-commit', 'touch post-commit-ran');
+    await repo.git('config', 'commit.gpgsign', 'true');
+    await repo.git('config', 'gpg.program', '/bin/false');
+    const base = /** @type {string} */ (await headSha(repo.dir));
+    await repo.write('a.txt', 'one\n');
+    const first = await checkpointCommit(repo.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [test]', trailers: { 'Nyitl-Spec': 'SPEC-001' } });
+    await repo.write('a.txt', 'two\n');
+    const second = await checkpointCommit(repo.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 2 fail [test]', trailers: { 'Nyitl-Spec': 'SPEC-001' } });
+    assert.ok(first && second);
+    assert.equal(await repo.exists('post-commit-ran'), false);
+    assert.deepEqual(await commitsBetween(repo.dir, base, second), [second, first]);
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('fullDiff ignores external diff tools, colors and prefix settings', async () => {
+  const repo = await makeRepo({ files: { 'a.txt': 'a\n' } });
+  try {
+    const base = /** @type {string} */ (await headSha(repo.dir));
+    await repo.git('config', 'diff.external', '/bin/false');
+    await repo.git('config', 'color.ui', 'always');
+    await repo.git('config', 'diff.noprefix', 'true');
+    await repo.write('a.txt', 'b\n');
+    const patch = await fullDiff(repo.dir, base, tmp(repo));
+    assert.match(patch, /^diff --git a\/a\.txt b\/a\.txt$/m);
+    assert.doesNotMatch(patch, /\u001b\[/);
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('diffs report symlink type changes, case-only renames and tab-led names', async () => {
+  const repo = await makeRepo({ files: { 'link.txt': 'plain\n', 'README.md': 'r\n' } });
+  try {
+    const { symlink } = await import('node:fs/promises');
+    await rm(join(repo.dir, 'link.txt'));
+    await symlink('README.md', join(repo.dir, 'link.txt'));
+    await repo.git('mv', 'README.md', 'readme.md');
+    await repo.git('reset', '-q');
+    await repo.write('\tlead.txt', 'x\n');
+    await repo.write('z.txt', 'one\ntwo\n');
+    const d = await tempIndexDiff(repo.dir, tmp(repo));
+    const paths = d.files.map((f) => `${f.status}:${f.path}`);
+    assert.ok(paths.includes('T:link.txt'), paths.join(','));
+    assert.ok(d.files.some((f) => f.path === 'readme.md'), 'the new case appears');
+    assert.ok(paths.includes('A:\tlead.txt'), paths.join(','));
+    assert.equal(d.insertions, 5);
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('a relative tmpDir resolves against the process, consistently', async () => {
+  const repo = await makeRepo({ files: { 'a.txt': 'a\n' } });
+  const elsewhere = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-cwd-')));
+  const saved = process.cwd();
+  try {
+    process.chdir(elsewhere);
+    await repo.write('a.txt', 'b\n');
+    const d = await tempIndexDiff(repo.dir, 'scratch');
+    assert.deepEqual(d.files, [{ status: 'M', path: 'a.txt' }]);
+    assert.deepEqual(await readdir(join(elsewhere, 'scratch')), []);
+  } finally {
+    process.chdir(saved);
+    await repo.cleanup();
+    await rm(elsewhere, { recursive: true, force: true });
+  }
+});
+
+test('commitTrailers strips CR from CRLF messages', async () => {
+  const repo = await makeRepo({ files: { 'a.txt': 'a\n' } });
+  try {
+    await repo.write('a.txt', 'b\n');
+    await repo.git('add', '-A');
+    await writeFile(join(repo.dir, '.msg'), 'chore: crlf\r\n\r\nNyitl-Spec: SPEC-001\r\n');
+    await repo.git('commit', '-q', '--cleanup=verbatim', '-F', '.msg');
+    const sha = /** @type {string} */ (await headSha(repo.dir));
+    assert.deepEqual((await commitTrailers(repo.dir, sha))['Nyitl-Spec'], ['SPEC-001']);
+  } finally {
     await repo.cleanup();
   }
 });
