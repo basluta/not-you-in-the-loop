@@ -136,6 +136,46 @@ export function applyUsage(state, specId, usage) {
 }
 
 /**
+ * A per-spec budget tripped in the current round (measured from roundStart).
+ * Called after a failing iteration only: a passing one always closes.
+ * @param {import('./types.mjs').SpecState} specState
+ * @param {import('./types.mjs').SpecBudget} budget
+ * @returns {BreakerReason|null}
+ */
+export function checkSpecBudget(specState, budget) {
+  if (specState.iterations - specState.roundStart.iterations >= budget.max_iterations) return 'max_iterations';
+  if (specState.tokens - specState.roundStart.tokens >= budget.max_tokens) return 'max_tokens';
+  if (specState.costUsd - specState.roundStart.costUsd >= budget.max_usd) return 'max_usd';
+  return null;
+}
+
+/**
+ * A goal-wide cumulative budget tripped; null limits are unlimited.
+ * @param {State} state
+ * @param {import('./types.mjs').GoalBudget} goalBudget
+ * @returns {BreakerReason|null}
+ */
+export function checkGoalBudget(state, goalBudget) {
+  if (goalBudget.max_tokens !== null && state.totals.tokens >= goalBudget.max_tokens) return 'max_tokens';
+  if (goalBudget.max_usd !== null && state.totals.costUsd >= goalBudget.max_usd) return 'max_usd';
+  return null;
+}
+
+/**
+ * Stall bookkeeping after a failing iteration: the count goes up when the tree
+ * did not change (after Scope's restore) or the failure repeats, and resets
+ * otherwise.
+ * @param {import('./types.mjs').SpecState} specState
+ * @param {{postScopeTree: string, preIterTree: string, signature: string|null}} iteration
+ */
+export function updateStall(specState, { postScopeTree, preIterTree, signature }) {
+  const unchanged = postScopeTree === preIterTree;
+  const repeated = signature !== null && signature === specState.lastFailureSignature;
+  specState.stallCount = unchanged || repeated ? specState.stallCount + 1 : 0;
+  specState.lastFailureSignature = signature;
+}
+
+/**
  * The end-of-run status and exit code when nothing is runnable.
  * @param {Map<string, IndexedSpec>} index
  * @param {Goal} goal
@@ -166,6 +206,26 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
     state.status = status;
     await store.writeState(state);
   };
+  /**
+   * Persists the breaker, calls onBreaker (an exception is only logged) and
+   * stops the run with exit 2.
+   * @param {BreakerReason} reason
+   * @param {string} detail
+   * @returns {Promise<RunResult>}
+   */
+  const tripBreaker = async (reason, detail) => {
+    state.breakerReason = reason;
+    await setStatus('breaker');
+    if (config.hooks.onBreaker) {
+      try {
+        await config.hooks.onBreaker({ spec: state.currentSpec, state }, reason);
+      } catch (e) {
+        log(`warning: hook onBreaker failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    const next = reason === 'tamper' ? 'inspect the repository, then run nyitl resume --ack-tamper' : 'raise the budget or fix the cause, then run nyitl resume';
+    return { exitCode: 2, message: `breaker ${reason} on ${state.currentSpec}: ${detail}; ${next}` };
+  };
   try {
     for (;;) {
       if (pause.requested || (await store.consumeControl())) {
@@ -182,7 +242,14 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
       }
       const spec = /** @type {IndexedSpec} */ (index.get(specId));
       const specState = (state.specs[specId] ??= newSpecState());
+      const goalBudget = resolveGoalBudget({ cli: { maxUsd: opts.maxUsd }, goal, config });
       if (state.currentSpec !== specId) {
+        // Goal budgets are checked before a spec starts, so a sprint over budget spends nothing more.
+        const over = checkGoalBudget(state, goalBudget);
+        if (over) {
+          state.currentSpec = specId;
+          return await tripBreaker(over, `the goal budget is spent before ${specId} starts`);
+        }
         state.currentSpec = specId;
         specState.baseSha ??= await headSha(repo);
         await store.writeState(state);
@@ -213,12 +280,9 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
       pendingManual = [];
       applyUsage(state, specId, r.usage);
       log(`${specId} iteration ${iteration}: ${r.verdict}`);
+      if (r.usage.tokens === null || r.usage.costUsd === null) log(`warning: usage unknown for ${specId} iteration ${iteration}; budgets cannot count it`);
 
-      if (r.verdict === 'breaker') {
-        state.breakerReason = 'tamper';
-        await setStatus('breaker');
-        return { exitCode: 2, message: `tamper breaker on ${specId}: ${r.receipt.warnings.join('; ')}. Inspect the repository, then run nyitl resume --ack-tamper` };
-      }
+      if (r.verdict === 'breaker') return await tripBreaker('tamper', r.receipt.warnings.join('; '));
       if (r.verdict === 'paused') {
         await setStatus('paused');
         return { exitCode: 3, message: `paused during ${specId} iteration ${iteration}; continue with nyitl resume` };
@@ -235,8 +299,17 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
           return failure(`cannot close ${specId}: ${closed.receipt.gates.at(-1)?.details ?? 'closure failed'}\n${closed.output}`.trim());
         }
         log(`${specId}: the closure commit was rejected by pre-commit; another iteration will fix it`);
+        r.receipt = closed.receipt;
       }
+
+      // A failing iteration (or a closure retry): stall, then budgets.
+      updateStall(specState, { postScopeTree: r.postScopeTree, preIterTree: r.preIterTree, signature: r.receipt.failureSignature });
       await store.writeState(state);
+      const specOver = checkSpecBudget(specState, budget);
+      if (specOver) return await tripBreaker(specOver, `the ${specId} budget for round ${specState.round} is spent`);
+      const goalOver = checkGoalBudget(state, goalBudget);
+      if (goalOver) return await tripBreaker(goalOver, 'the goal budget is spent');
+      if (specState.stallCount >= budget.stall_limit) return await tripBreaker('stall', `${specState.stallCount} iterations without progress`);
     }
   } catch (e) {
     state.status = 'failed';
