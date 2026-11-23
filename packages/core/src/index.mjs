@@ -12,3 +12,5 @@ export {
 export {
   GraphError, loadSpecIndex, loadGoal, validateGraph, topoOrder, nextRunnable, goalStatusFromSpecs, dependentsOf, explainBlocked,
 } from './spec-index.mjs';
+export { writeFileAtomic, writeJsonAtomic, readJsonOrNull } from './fs-atomic.mjs';
+export { LockHeldError, isPidAlive, newSpecState, newState, createStore } from './state-store.mjs';
