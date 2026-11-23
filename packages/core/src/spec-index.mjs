@@ -45,6 +45,7 @@ async function markdownFiles(repoRoot, dir, top) {
  * @returns {Promise<SpecIndex>}
  */
 export async function loadSpecIndex(repoRoot, specsDir) {
+  specsDir = specsDir.replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
   let files;
   try {
     files = await markdownFiles(repoRoot, specsDir, true);
@@ -72,18 +73,23 @@ export async function loadSpecIndex(repoRoot, specsDir) {
  * @returns {Promise<Goal>}
  */
 export async function loadGoal(repoRoot, goalPath) {
+  let text;
+  try {
+    text = await readFile(join(repoRoot, goalPath), 'utf8');
+  } catch (e) {
+    if (/** @type {NodeJS.ErrnoException} */ (e).code === 'ENOENT') throw new GraphError(`${goalPath} does not exist`);
+    throw e;
+  }
   let raw;
   try {
-    raw = JSON.parse(await readFile(join(repoRoot, goalPath), 'utf8'));
+    raw = JSON.parse(text);
   } catch (e) {
-    const err = /** @type {NodeJS.ErrnoException} */ (e);
-    if (err.code === 'ENOENT') throw new GraphError(`${goalPath} does not exist`);
-    throw new GraphError(`${goalPath} is not valid JSON: ${err.message}`);
+    throw new GraphError(`${goalPath} is not valid JSON: ${/** @type {Error} */ (e).message}`);
   }
   const bad = (/** @type {string} */ m) => new GraphError(`${goalPath}: ${m}`);
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw bad('the goal must be a JSON object');
   if (typeof raw.id !== 'string' || raw.id.trim() === '') throw bad('"id" must be a non-empty string');
-  if (!Array.isArray(raw.specs) || raw.specs.some((/** @type {unknown} */ s) => typeof s !== 'string')) throw bad('"specs" must be an array of spec ids');
+  if (!Array.isArray(raw.specs) || raw.specs.some((/** @type {unknown} */ s) => typeof s !== 'string' || s.trim() === '')) throw bad('"specs" must be an array of spec ids');
   if (new Set(raw.specs).size !== raw.specs.length) throw bad('"specs" lists a spec twice');
   if (raw.title !== undefined && typeof raw.title !== 'string') throw bad('"title" must be a string');
   /** @type {Goal} */
@@ -115,6 +121,25 @@ const depsOf = (index, id) => index.get(id)?.parsed.frontmatter.depends_on ?? []
  * @param {string} id
  */
 const statusOf = (index, id) => index.get(id)?.parsed.frontmatter.status;
+
+/**
+ * Every spec `id` depends on, directly or through other specs. On a cycle
+ * through `id`, the result contains `id` itself.
+ * @param {SpecIndex} index
+ * @param {string} id
+ * @returns {Set<string>}
+ */
+function transitiveDeps(index, id) {
+  const seen = new Set();
+  const stack = [...depsOf(index, id)];
+  while (stack.length) {
+    const d = /** @type {string} */ (stack.pop());
+    if (seen.has(d)) continue;
+    seen.add(d);
+    stack.push(...depsOf(index, d));
+  }
+  return seen;
+}
 
 /**
  * Throws a GraphError on unknown IDs, master specs in the goal or as dependencies, and cycles.
@@ -162,7 +187,8 @@ export function validateGraph(index, goal) {
 }
 
 /**
- * Kahn's algorithm over the subgraph of `ids`, ties broken by ID.
+ * Kahn's algorithm over `ids`, ties broken by ID. Ordering constraints that
+ * pass through specs outside `ids` are kept.
  * @param {SpecIndex} index
  * @param {string[]} ids
  * @returns {string[]}
@@ -174,7 +200,7 @@ export function topoOrder(index, ids) {
   /** @type {Map<string, string[]>} */
   const dependents = new Map();
   for (const id of set) {
-    const deps = depsOf(index, id).filter((d) => set.has(d));
+    const deps = [...transitiveDeps(index, id)].filter((d) => set.has(d));
     indegree.set(id, deps.length);
     for (const d of deps) dependents.set(d, [...(dependents.get(d) ?? []), id]);
   }
@@ -201,19 +227,19 @@ export function topoOrder(index, ids) {
  * @param {SpecIndex} index
  * @param {string} id
  */
-const depsSatisfied = (index, id) => depsOf(index, id).every((d) => ['built', 'done'].includes(statusOf(index, d) ?? ''));
+const unmetDeps = (index, id) => [...transitiveDeps(index, id)].filter((d) => !['built', 'done'].includes(statusOf(index, d) ?? '')).sort();
 
 /**
- * The first `ready` goal spec, in topological order, whose dependencies are all `built` or `done`.
+ * The first `ready` goal spec, in topological order, whose dependencies (transitively) are all `built` or `done`.
  * @param {SpecIndex} index
  * @param {Goal} goal
  * @param {{targetSpec?: string|null}} opts
  * @returns {string|null}
  */
 export function nextRunnable(index, goal, { targetSpec = null } = {}) {
-  const ids = targetSpec ? goal.specs.filter((id) => id === targetSpec) : goal.specs;
+  const ids = targetSpec !== null && targetSpec !== undefined ? goal.specs.filter((id) => id === targetSpec) : goal.specs;
   for (const id of topoOrder(index, ids)) {
-    if (statusOf(index, id) === 'ready' && depsSatisfied(index, id)) return id;
+    if (statusOf(index, id) === 'ready' && unmetDeps(index, id).length === 0) return id;
   }
   return null;
 }
@@ -266,7 +292,7 @@ export function explainBlocked(index, goal) {
     const status = statusOf(index, id);
     if (status === 'draft') out.push(`${id} is draft`);
     else if (status === 'ready') {
-      const waiting = depsOf(index, id).filter((d) => !['built', 'done'].includes(statusOf(index, d) ?? ''));
+      const waiting = unmetDeps(index, id);
       if (waiting.length) out.push(`${id} waits for ${waiting.map((d) => `${d} (${statusOf(index, d) ?? 'unknown'})`).join(', ')}`);
     }
   }
