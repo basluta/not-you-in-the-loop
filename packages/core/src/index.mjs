@@ -25,3 +25,4 @@ export {
 } from './adapters/index.mjs';
 export { buildPrompt } from './prompt.mjs';
 export { normalizeOutput, failureSignature } from './signature.mjs';
+export { takeSnapshot, checkTamper } from './tamper.mjs';
