@@ -1,0 +1,203 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { rm, rename, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { makeRepo } from '../../helpers/repo.mjs';
+import { specText } from '../../helpers/spec-text.mjs';
+import { runScopeGate, restorePaths, isCaseInsensitive } from '../../../packages/core/src/gates/scope.mjs';
+import { tempIndexDiff, worktreeTree, treeOf } from '../../../packages/core/src/git.mjs';
+import { parseSpec } from '../../../packages/core/src/spec-parser.mjs';
+import { resolveConfig } from '../../../packages/core/src/config.mjs';
+import { createStore } from '../../../packages/core/src/state-store.mjs';
+
+const FILES = {
+  'src/a.txt': 'a\n',
+  'src/secret/k.txt': 'key\n',
+  'tests/locked.test.mjs': 'locked\n',
+  'docs/readme.md': 'docs\n',
+  'docs/dir with space/ü.md': 'unicode\n',
+  'other/x.txt': 'x\n',
+  'other/y.txt': 'same content for rename detection\n',
+  'README.md': 'readme\n',
+  'AGENTS.md': 'agents\n',
+  'packages/a/AGENTS.md': 'nested agents\n',
+  'specs/constitution.md': 'constitution\n',
+  'specs/GOAL.json': '{}\n',
+  'nyitl.config.mjs': 'export default {};\n',
+};
+
+/**
+ * @param {{allow?: string[], deny?: string[], locked?: string[]}} [scope]
+ */
+async function fixture(scope = {}) {
+  const repo = await makeRepo({ files: FILES });
+  const text = specText({
+    allow: scope.allow ?? ['src/**', 'tests/**'],
+    deny: scope.deny ?? ['src/secret/**'],
+    locked: scope.locked ?? ['tests/locked.test.mjs'],
+    contextFiles: ['packages/a/AGENTS.md'],
+  });
+  const spec = { id: 'SPEC-001', path: 'specs/SPEC-001.md', text, parsed: parseSpec(text) };
+  const config = resolveConfig({ context: { files: ['AGENTS.md'] } });
+  const store = createStore(repo.dir);
+  const gate = async (/** @type {import('../../../packages/core/src/types.mjs').Violation[]} */ extraViolations = []) => {
+    const diff = await tempIndexDiff(repo.dir, store.paths.tmp);
+    return runScopeGate({ repo: repo.dir, store, spec, config, goalPath: 'specs/GOAL.json', changedFiles: diff.files, extraViolations });
+  };
+  /** @returns {Promise<string[]>} paths still changed against HEAD */
+  const remaining = async () => (await tempIndexDiff(repo.dir, store.paths.tmp)).files.map((f) => f.path).sort();
+  return { repo, store, gate, remaining };
+}
+
+test('files inside allow are kept', async () => {
+  const f = await fixture();
+  try {
+    await f.repo.write('src/a.txt', 'changed\n');
+    await f.repo.write('src/new.txt', 'new\n');
+    const r = await f.gate();
+    assert.equal(r.result.name, 'scope');
+    assert.equal(r.result.status, 'pass');
+    assert.deepEqual(r.violations, []);
+    assert.deepEqual(r.restored, []);
+    assert.deepEqual(await f.remaining(), ['src/a.txt', 'src/new.txt']);
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('out-of-scope modified, added, deleted, renamed and staged files are restored', async () => {
+  const f = await fixture();
+  try {
+    await f.repo.write('src/a.txt', 'kept\n');
+    await f.repo.write('docs/readme.md', 'changed\n');
+    await f.repo.write('docs/new/deep.md', 'new\n');
+    await rm(join(f.repo.dir, 'other/x.txt'));
+    await rename(join(f.repo.dir, 'other/y.txt'), join(f.repo.dir, 'src/y.txt'));
+    await f.repo.write('out/staged.txt', 'staged\n');
+    await f.repo.git('add', 'out/staged.txt');
+    const r = await f.gate();
+    assert.equal(r.result.status, 'fail');
+    assert.deepEqual(r.violations.map((v) => `${v.path}:${v.rule}`).sort(), [
+      'docs/new/deep.md:outside-allow', 'docs/readme.md:outside-allow', 'other/x.txt:outside-allow', 'other/y.txt:outside-allow', 'out/staged.txt:outside-allow',
+    ]);
+    assert.deepEqual(await f.remaining(), ['src/a.txt']);
+    assert.equal(await f.repo.read('other/y.txt'), 'same content for rename detection\n');
+    assert.equal(await f.repo.exists('src/y.txt'), false);
+    assert.equal(await f.repo.exists('docs/new'), false, 'empty directories left by deleted files are removed');
+    assert.equal(await f.repo.git('diff', '--cached', '--name-only'), '');
+    assert.deepEqual(r.restored.sort(), ['docs/new/deep.md', 'docs/readme.md', 'other/x.txt', 'other/y.txt', 'out/staged.txt', 'src/y.txt']);
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('deny wins over allow and locked files are restored', async () => {
+  const f = await fixture();
+  try {
+    await f.repo.write('src/secret/k.txt', 'leaked\n');
+    await f.repo.write('tests/locked.test.mjs', 'weakened\n');
+    await f.repo.write('tests/other.test.mjs', 'fine\n');
+    const r = await f.gate();
+    assert.deepEqual(r.violations.map((v) => `${v.path}:${v.rule}`).sort(), ['src/secret/k.txt:deny', 'tests/locked.test.mjs:locked']);
+    assert.equal(await f.repo.read('src/secret/k.txt'), 'key\n');
+    assert.equal(await f.repo.read('tests/locked.test.mjs'), 'locked\n');
+    assert.deepEqual(await f.remaining(), ['tests/other.test.mjs']);
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('global deny applies even with allow **', async () => {
+  const f = await fixture({ allow: ['**'], deny: [], locked: [] });
+  try {
+    for (const p of ['specs/constitution.md', 'specs/GOAL.json', 'AGENTS.md', 'packages/a/AGENTS.md', 'nyitl.config.mjs']) await f.repo.write(p, 'tampered\n');
+    await f.repo.write('specs/SPEC-009.md', 'a new spec\n');
+    await f.repo.write('anything/else.txt', 'fine\n');
+    const r = await f.gate();
+    assert.deepEqual(r.violations.map((v) => `${v.path}:${v.rule}`).sort(), [
+      'AGENTS.md:global-deny', 'nyitl.config.mjs:global-deny', 'packages/a/AGENTS.md:global-deny',
+      'specs/GOAL.json:global-deny', 'specs/SPEC-009.md:global-deny', 'specs/constitution.md:global-deny',
+    ]);
+    assert.deepEqual(await f.remaining(), ['anything/else.txt']);
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('case-only rename outside allow is undone', async (t) => {
+  const f = await fixture();
+  try {
+    if (!(await isCaseInsensitive(f.repo.dir))) {
+      t.skip('the filesystem is case-sensitive');
+      return;
+    }
+    await rename(join(f.repo.dir, 'README.md'), join(f.repo.dir, 'readme.md'));
+    const r = await f.gate();
+    assert.equal(r.result.status, 'fail');
+    assert.ok(r.violations.some((v) => v.path === 'readme.md' && v.rule === 'outside-allow'));
+    const names = await readdir(f.repo.dir);
+    assert.ok(names.includes('README.md'));
+    assert.ok(!names.includes('readme.md'));
+    assert.deepEqual(await f.remaining(), []);
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('only-new-files builder is not an empty diff', async () => {
+  const f = await fixture();
+  try {
+    await f.repo.write('src/only-new.txt', 'new\n');
+    const r = await f.gate();
+    assert.equal(r.result.status, 'pass');
+    assert.notEqual(r.postScopeTree, await treeOf(f.repo.dir, 'HEAD'));
+    assert.equal(r.postScopeTree, await worktreeTree(f.repo.dir, f.store.paths.tmp));
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('extra violations fail the gate', async () => {
+  const f = await fixture();
+  try {
+    const r = await f.gate([{ path: null, rule: 'agent-commit' }]);
+    assert.equal(r.result.status, 'fail');
+    assert.deepEqual(r.violations, [{ path: null, rule: 'agent-commit' }]);
+    assert.deepEqual(r.restored, []);
+    assert.equal(r.postScopeTree, await treeOf(f.repo.dir, 'HEAD'));
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('paths with spaces and unicode are restored', async () => {
+  const f = await fixture();
+  try {
+    await f.repo.write('docs/dir with space/ü.md', 'changed\n');
+    await f.repo.write('docs/ä ö [x] *.md', 'new\n');
+    const r = await f.gate();
+    assert.deepEqual(r.violations.map((v) => v.path).sort(), ['docs/dir with space/ü.md', 'docs/ä ö [x] *.md']);
+    assert.equal(await f.repo.read('docs/dir with space/ü.md'), 'unicode\n');
+    assert.equal(await f.repo.exists('docs/ä ö [x] *.md'), false);
+    assert.deepEqual(await f.remaining(), []);
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('restorePaths to a worktree snapshot undoes later edits and keeps uncommitted earlier work', async () => {
+  const f = await fixture();
+  try {
+    await f.repo.write('src/a.txt', 'builder work\n');
+    await f.repo.git('add', 'src/a.txt');
+    const snapshot = await worktreeTree(f.repo.dir, f.store.paths.tmp);
+    await f.repo.write('src/a.txt', 'auditor edit\n');
+    await f.repo.write('src/auditor-new.txt', 'auditor file\n');
+    await restorePaths(f.repo.dir, ['src/a.txt', 'src/auditor-new.txt'], { source: snapshot });
+    assert.equal(await f.repo.read('src/a.txt'), 'builder work\n');
+    assert.equal(await f.repo.exists('src/auditor-new.txt'), false);
+    assert.equal(await f.repo.git('diff', '--cached', '--name-only'), 'src/a.txt', 'the index is left alone');
+  } finally {
+    await f.repo.cleanup();
+  }
+});

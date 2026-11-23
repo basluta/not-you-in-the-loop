@@ -1,0 +1,145 @@
+// The Scope gate (design §5.5 step 6.1): every changed path must be inside
+// scope.allow and outside the global deny, locked and deny lists; violating
+// paths are restored.
+import { rm, rmdir } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { matchAny } from '../glob.mjs';
+import { globalDeny } from '../config.mjs';
+import { git, worktreeTree } from '../git.mjs';
+
+/** @typedef {import('../types.mjs').IndexedSpec} IndexedSpec */
+/** @typedef {import('../types.mjs').ResolvedConfig} ResolvedConfig */
+/** @typedef {import('../types.mjs').ChangedFile} ChangedFile */
+/** @typedef {import('../types.mjs').Violation} Violation */
+/** @typedef {import('../types.mjs').GateResult} GateResult */
+/** @typedef {import('../state-store.mjs').Store} Store */
+
+/**
+ * @param {string} repo
+ * @returns {Promise<boolean>}
+ */
+export async function isCaseInsensitive(repo) {
+  const r = await git(repo, ['config', '--bool', 'core.ignorecase'], { allowFail: true });
+  return r.stdout.trim() === 'true';
+}
+
+/**
+ * Runs a git command over a NUL-separated pathspec list on stdin, so any
+ * number of paths with any characters is safe.
+ * @param {string} repo
+ * @param {string[]} args
+ * @param {string[]} paths
+ */
+async function gitWithPaths(repo, args, paths) {
+  if (paths.length === 0) return;
+  await git(repo, ['--literal-pathspecs', ...args, '--pathspec-from-file=-', '--pathspec-file-nul'], { input: `${paths.join('\0')}\0` });
+}
+
+/**
+ * Removes the directories left empty by deleted files, up to the repository root.
+ * @param {string} repo
+ * @param {string} rel
+ */
+async function pruneEmptyParents(repo, rel) {
+  for (let dir = dirname(rel); dir !== '.' && dir !== ''; dir = dirname(dir)) {
+    try {
+      await rmdir(join(repo, dir));
+    } catch {
+      return;
+    }
+  }
+}
+
+/**
+ * Puts `paths` back as they are in `source` (default HEAD): paths absent from
+ * `source` are deleted first, then the others are restored. Deleting first
+ * keeps case-only renames safe on case-insensitive filesystems. Only a HEAD
+ * restore touches the index.
+ * @param {string} repo
+ * @param {string[]} paths
+ * @param {{source?: string}} [opts]
+ */
+export async function restorePaths(repo, paths, opts = {}) {
+  const source = opts.source ?? 'HEAD';
+  const toHead = source === 'HEAD';
+  const listed = await git(repo, ['ls-tree', '-r', '-z', '--name-only', source]);
+  const inSource = new Set(listed.stdout.split('\0').filter(Boolean));
+  /** @type {Map<string, string>} */
+  const folded = new Map();
+  if (await isCaseInsensitive(repo)) for (const p of inSource) folded.set(p.toLowerCase(), p);
+
+  /** @type {string[]} */
+  const toDelete = [];
+  /** @type {Set<string>} */
+  const toRestore = new Set();
+  for (const p of new Set(paths)) {
+    if (inSource.has(p)) toRestore.add(p);
+    else {
+      toDelete.push(p);
+      const original = folded.get(p.toLowerCase());
+      if (original !== undefined) toRestore.add(original);
+    }
+  }
+  if (toHead) await gitWithPaths(repo, ['rm', '-q', '--cached', '--ignore-unmatch', '-r'], toDelete);
+  for (const p of toDelete) {
+    await rm(join(repo, p), { recursive: true, force: true });
+    await pruneEmptyParents(repo, p);
+  }
+  await gitWithPaths(repo, ['restore', `--source=${source}`, ...(toHead ? ['--staged'] : []), '--worktree'], [...toRestore]);
+}
+
+/**
+ * @param {{repo: string, store: Store, spec: IndexedSpec, config: ResolvedConfig, goalPath: string, changedFiles: ChangedFile[], extraViolations: Violation[]}} args
+ * @returns {Promise<{result: GateResult, violations: Violation[], restored: string[], postScopeTree: string}>}
+ */
+export async function runScopeGate({ repo, store, spec, config, goalPath, changedFiles, extraViolations }) {
+  const ci = { caseInsensitive: await isCaseInsensitive(repo) };
+  const scope = spec.parsed.frontmatter.scope;
+  /** @type {[Violation['rule'], string[]][]} */
+  const rules = [
+    ['global-deny', globalDeny({ config, goalPath, spec })],
+    ['locked', scope.locked],
+    ['deny', scope.deny],
+  ];
+  /** @param {string} path @returns {Violation['rule']|null} */
+  const ruleFor = (path) => {
+    for (const [rule, patterns] of rules) if (matchAny(patterns, path, ci)) return rule;
+    return matchAny(scope.allow, path, ci) ? null : 'outside-allow';
+  };
+
+  /** @type {Violation[]} */
+  const own = [];
+  /** @type {Set<string>} */
+  const restore = new Set();
+  for (const f of changedFiles) {
+    const sides = f.oldPath ? [f.oldPath, f.path] : [f.path];
+    let violated = false;
+    for (const p of sides) {
+      const rule = ruleFor(p);
+      if (rule) {
+        own.push({ path: p, rule });
+        violated = true;
+      }
+    }
+    // Both sides of a violating rename go back.
+    if (violated) for (const p of sides) restore.add(p);
+  }
+  const restored = [...restore];
+  await restorePaths(repo, restored);
+  const postScopeTree = await worktreeTree(repo, store.paths.tmp);
+
+  const violations = [...extraViolations, ...own];
+  const failed = violations.length > 0;
+  return {
+    result: {
+      name: 'scope',
+      status: failed ? 'fail' : 'pass',
+      details: failed
+        ? `${violations.length} violation(s): ${violations.map((v) => `${v.path ?? '(repository)'} [${v.rule}]`).join(', ')}`
+        : 'every change is inside scope',
+    },
+    violations,
+    restored,
+    postScopeTree,
+  };
+}

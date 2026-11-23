@@ -26,3 +26,4 @@ export {
 export { buildPrompt } from './prompt.mjs';
 export { normalizeOutput, failureSignature } from './signature.mjs';
 export { takeSnapshot, checkTamper } from './tamper.mjs';
+export { runScopeGate, restorePaths, isCaseInsensitive } from './gates/scope.mjs';
