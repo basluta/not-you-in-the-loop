@@ -5,3 +5,7 @@ export const version = JSON.parse(readFileSync(new URL('../../../package.json', 
 
 export { GlobError, validatePattern, matchAny } from './glob.mjs';
 export { SpecParseError, parseSpec, rewriteStatusLine } from './spec-parser.mjs';
+export {
+  ConfigError, CONFIG_FILE, DEFAULT_SPEC_BUDGET, resolveConfig, loadConfig,
+  resolveSpecBudget, resolveGoalBudget, resolveVerifyCommands, globalDeny,
+} from './config.mjs';
