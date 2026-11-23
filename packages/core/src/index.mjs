@@ -4,3 +4,4 @@ import { readFileSync } from 'node:fs';
 export const version = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).version;
 
 export { GlobError, validatePattern, matchAny } from './glob.mjs';
+export { SpecParseError, parseSpec, rewriteStatusLine } from './spec-parser.mjs';
