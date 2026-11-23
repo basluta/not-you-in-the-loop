@@ -225,3 +225,11 @@ test('specText keeps one line ending style', () => {
   const t = specText({ eol: '\r\n', objective: 'one\ntwo', extraBody: 'a\nb' });
   assert.equal(t.replace(/\r\n/g, '').includes('\n'), false);
 });
+
+test('spec budgets use integer counts and spec trailers are well formed', () => {
+  assert.throws(() => parseSpec(specText({ budget: { max_iterations: 2.5 } })), fieldError('budget.max_iterations'));
+  assert.doesNotThrow(() => parseSpec(specText({ budget: { max_usd: 2.5 } })));
+  assert.throws(() => parseSpec(specText({ commit: { trailers: { 'Bad Name': 'x' } } })), fieldError('commit.trailers'));
+  assert.throws(() => parseSpec(specText({ commit: { trailers: { Ok: 'a\nForged: b' } } })), fieldError('commit.trailers'));
+  assert.doesNotThrow(() => parseSpec(specText({ commit: { trailers: { 'Changelog-IT': 'voce' } } })));
+});

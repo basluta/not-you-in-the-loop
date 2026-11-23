@@ -2,6 +2,7 @@
 // verification section, and the one-line `status:` rewrite.
 import YAML from 'yaml';
 import { validatePattern, GlobError } from './glob.mjs';
+import { budgetValueError, trailerError } from './config.mjs';
 
 /** @typedef {import('./types.mjs').ParsedSpec} ParsedSpec */
 /** @typedef {import('./types.mjs').SpecFrontmatter} SpecFrontmatter */
@@ -28,7 +29,6 @@ export class SpecParseError extends Error {
 const STATUSES = ['draft', 'ready', 'built', 'done'];
 const KINDS = ['task', 'master'];
 const COMMIT_TYPES = ['feat', 'fix', 'refactor', 'docs', 'style', 'test', 'chore', 'perf', 'build', 'ci'];
-const BUDGET_KEYS = ['max_iterations', 'max_tokens', 'max_usd', 'stall_limit', 'iteration_timeout_ms'];
 const STATUS_LINE = /^(status:\s*)(['"]?)([a-z]+)\2(\s*(?:#.*)?)$/;
 
 /**
@@ -109,9 +109,12 @@ function checkFrontmatter(raw, err) {
       else commit.scope = commitRaw.scope;
     }
     const trailers = commitRaw.trailers ?? {};
-    if (!isObject(trailers) || Object.values(trailers).some((v) => typeof v !== 'string')) {
-      err('commit.trailers', 'commit.trailers must map trailer names to strings');
-    } else commit.trailers = trailers;
+    if (!isObject(trailers)) err('commit.trailers', 'commit.trailers must map trailer names to strings');
+    else {
+      const bad = Object.entries(trailers).map(([k, v]) => trailerError(k, v)).filter(Boolean);
+      for (const why of bad) err('commit.trailers', `commit.trailers: ${why}`);
+      if (bad.length === 0) commit.trailers = trailers;
+    }
   }
 
   const scopeRaw = raw.scope ?? {};
@@ -146,8 +149,8 @@ function checkFrontmatter(raw, err) {
   if (!isObject(budgetRaw)) err('budget', 'budget must be a mapping');
   else {
     for (const [k, v] of Object.entries(budgetRaw)) {
-      if (!BUDGET_KEYS.includes(k)) err(`budget.${k}`, `unknown budget key budget.${k} (known: ${BUDGET_KEYS.join(', ')})`);
-      else if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) err(`budget.${k}`, `budget.${k} must be a positive number`);
+      const why = budgetValueError(k, v);
+      if (why) err(`budget.${k}`, `budget: ${why}`);
       else budget[k] = v;
     }
   }
