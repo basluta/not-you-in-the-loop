@@ -24,6 +24,7 @@ const FILES = {
   'specs/constitution.md': 'constitution\n',
   'specs/GOAL.json': '{}\n',
   'nyitl.config.mjs': 'export default {};\n',
+  'docs/[x] *.md': 'glob-like name\n',
 };
 
 /**
@@ -70,6 +71,7 @@ test('out-of-scope modified, added, deleted, renamed and staged files are restor
   try {
     await f.repo.write('src/a.txt', 'kept\n');
     await f.repo.write('docs/readme.md', 'changed\n');
+    await f.repo.git('add', 'docs/readme.md');
     await f.repo.write('docs/new/deep.md', 'new\n');
     await rm(join(f.repo.dir, 'other/x.txt'));
     await rename(join(f.repo.dir, 'other/y.txt'), join(f.repo.dir, 'src/y.txt'));
@@ -199,5 +201,82 @@ test('restorePaths to a worktree snapshot undoes later edits and keeps uncommitt
     assert.equal(await f.repo.git('diff', '--cached', '--name-only'), 'src/a.txt', 'the index is left alone');
   } finally {
     await f.repo.cleanup();
+  }
+});
+
+test('a file replacing a tracked directory never unstages the allowed files under it', async () => {
+  const f = await fixture({ allow: ['src/sub/**'], deny: [], locked: [] });
+  try {
+    await f.repo.write('src/sub/keep.txt', 'keep\n');
+    await f.repo.git('add', '-A');
+    await f.repo.git('commit', '-qm', 'chore: add sub');
+    await rm(join(f.repo.dir, 'src/sub'), { recursive: true });
+    await f.repo.write('src/sub', 'a file where a directory was\n');
+    const r = await f.gate();
+    assert.ok(r.violations.some((v) => v.path === 'src/sub'));
+    assert.equal(await f.repo.git('diff', '--cached', '--name-only'), '', 'the index still matches HEAD');
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('restorePaths refuses paths outside the repository', async () => {
+  const f = await fixture();
+  try {
+    for (const bad of ['', '.', '/etc/hosts', '../outside', 'a/../../b', '.git/config', '.git']) {
+      await assert.rejects(restorePaths(f.repo.dir, [bad]), /restore/, JSON.stringify(bad));
+    }
+    assert.equal(await f.repo.exists('.git/config'), true);
+    await restorePaths(f.repo.dir, []);
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('matching is case-insensitive when the repository is', async () => {
+  const f = await fixture();
+  try {
+    await f.repo.git('config', 'core.ignorecase', 'true');
+    const diff = /** @type {import('../../../packages/core/src/types.mjs').ChangedFile[]} */ ([
+      { status: 'M', path: 'TESTS/LOCKED.test.mjs' },
+      { status: 'M', path: 'agents.md' },
+      { status: 'M', path: 'SRC/Secret/k.txt' },
+      { status: 'A', path: 'SRC/ok.txt' },
+    ]);
+    const { scopeViolations } = await import('../../../packages/core/src/gates/scope.mjs');
+    const text = specText({ allow: ['src/**', 'tests/**'], deny: ['src/secret/**'], locked: ['tests/locked.test.mjs'] });
+    const spec = { id: 'SPEC-001', path: 'specs/SPEC-001.md', text, parsed: parseSpec(text) };
+    const r = await scopeViolations({ repo: f.repo.dir, spec, config: resolveConfig({ context: { files: ['AGENTS.md'] } }), goalPath: 'specs/GOAL.json', changedFiles: diff });
+    assert.deepEqual(r.violations.map((v) => `${v.path}:${v.rule}`), ['TESTS/LOCKED.test.mjs:locked', 'agents.md:global-deny', 'SRC/Secret/k.txt:deny']);
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('the first matching rule names the violation; renames out of allow restore both sides', async () => {
+  const f = await fixture({ allow: ['**'], deny: ['specs/**', 'tests/**'], locked: ['AGENTS.md', 'tests/locked.test.mjs'] });
+  try {
+    await f.repo.write('AGENTS.md', 'x\n');
+    await f.repo.write('tests/locked.test.mjs', 'x\n');
+    await f.repo.write('specs/constitution.md', 'x\n');
+    const r = await f.gate();
+    assert.deepEqual(r.violations.map((v) => `${v.path}:${v.rule}`).sort(), ['AGENTS.md:global-deny', 'specs/constitution.md:global-deny', 'tests/locked.test.mjs:locked']);
+  } finally {
+    await f.repo.cleanup();
+  }
+  const g = await fixture();
+  try {
+    await rename(join(g.repo.dir, 'src/a.txt'), join(g.repo.dir, 'docs/moved.txt'));
+    await g.repo.write('docs/[x] *.md', 'changed\n');
+    await g.repo.git('add', 'docs/[x] *.md');
+    const r = await g.gate();
+    assert.ok(r.violations.some((v) => v.path === 'docs/moved.txt'));
+    assert.equal(await g.repo.read('src/a.txt'), 'a\n');
+    assert.equal(await g.repo.exists('docs/moved.txt'), false);
+    assert.equal(await g.repo.read('docs/[x] *.md'), 'glob-like name\n');
+    assert.deepEqual(await g.remaining(), []);
+    assert.equal(await g.repo.git('diff', '--cached', '--name-only'), '');
+  } finally {
+    await g.repo.cleanup();
   }
 });

@@ -2,7 +2,7 @@
 // scope.allow and outside the global deny, locked and deny lists; violating
 // paths are restored.
 import { rm, rmdir } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { matchAny } from '../glob.mjs';
 import { globalDeny } from '../config.mjs';
 import { git, worktreeTree } from '../git.mjs';
@@ -36,6 +36,22 @@ async function gitWithPaths(repo, args, paths) {
 }
 
 /**
+ * Refuses a path that is not a repository file: empty, absolute, climbing
+ * out with `..`, or inside `.git`.
+ * @param {string} repo
+ * @param {string} p
+ */
+function checkRepoPath(repo, p) {
+  const root = resolve(repo);
+  const abs = resolve(root, p);
+  const segments = p.split('/');
+  const inside = abs.startsWith(`${root}${sep}`);
+  if (!p || p.startsWith('/') || segments.includes('..') || segments[0] === '.git' || !inside || abs === join(root, '.git')) {
+    throw new Error(`cannot restore ${JSON.stringify(p)}: not a file inside the repository`);
+  }
+}
+
+/**
  * Removes the directories left empty by deleted files, up to the repository root.
  * @param {string} repo
  * @param {string} rel
@@ -60,6 +76,8 @@ async function pruneEmptyParents(repo, rel) {
  * @param {{source?: string}} [opts]
  */
 export async function restorePaths(repo, paths, opts = {}) {
+  if (paths.length === 0) return;
+  for (const p of paths) checkRepoPath(repo, p);
   const source = opts.source ?? 'HEAD';
   const toHead = source === 'HEAD';
   const listed = await git(repo, ['ls-tree', '-r', '-z', '--name-only', source]);
@@ -80,7 +98,9 @@ export async function restorePaths(repo, paths, opts = {}) {
       if (original !== undefined) toRestore.add(original);
     }
   }
-  if (toHead) await gitWithPaths(repo, ['rm', '-q', '--cached', '--ignore-unmatch', '-r'], toDelete);
+  // Exact index entries only: a pathspec would also match a directory prefix
+  // and unstage every allowed file under it.
+  if (toHead && toDelete.length) await git(repo, ['update-index', '--force-remove', '-z', '--stdin'], { input: `${toDelete.join('\0')}\0` });
   for (const p of toDelete) {
     await rm(join(repo, p), { recursive: true, force: true });
     await pruneEmptyParents(repo, p);
