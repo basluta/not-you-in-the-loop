@@ -1,0 +1,8 @@
+{"type":"thread.started","thread_id":"t-1"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"Thinking about it."}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"First message."}}
+{"type":"turn.completed","usage":{"input_tokens":900,"cached_input_tokens":100,"output_tokens":50}}
+not json at all
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Final answer."}}
+{"type":"turn.completed","usage":{"input_tokens":2000,"cached_input_tokens":700,"output_tokens":150}}

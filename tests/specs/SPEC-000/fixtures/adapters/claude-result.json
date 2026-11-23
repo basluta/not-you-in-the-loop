@@ -1,0 +1,1 @@
+{"type":"result","subtype":"success","is_error":false,"duration_ms":4210,"num_turns":3,"result":"Implemented the change.","session_id":"00000000-0000-0000-0000-000000000000","total_cost_usd":0.0421,"usage":{"input_tokens":1200,"cache_creation_input_tokens":300,"cache_read_input_tokens":4500,"output_tokens":800,"service_tier":"standard"}}
