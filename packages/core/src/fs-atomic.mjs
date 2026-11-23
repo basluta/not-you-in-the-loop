@@ -1,5 +1,6 @@
-// Atomic writes: a temp file in the same directory, then rename (design §5.5 step 8).
-import { mkdir, writeFile, rename, rm, readFile } from 'node:fs/promises';
+// Atomic writes: a temp file in the same directory, flushed, then renamed
+// over the target (design §5.5 step 8).
+import { mkdir, open, rename, rm, readFile } from 'node:fs/promises';
 import { dirname, basename, join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
@@ -13,10 +14,16 @@ export async function writeFileAtomic(path, text) {
   await mkdir(dir, { recursive: true });
   const tmp = join(dir, `.${basename(path)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   try {
-    await writeFile(tmp, text);
+    const fh = await open(tmp, 'wx');
+    try {
+      await fh.writeFile(text);
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
     await rename(tmp, path);
   } catch (e) {
-    await rm(tmp, { force: true });
+    await rm(tmp, { force: true }).catch(() => {});
     throw e;
   }
 }
@@ -27,7 +34,9 @@ export async function writeFileAtomic(path, text) {
  * @returns {Promise<void>}
  */
 export async function writeJsonAtomic(path, value) {
-  await writeFileAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
+  const json = JSON.stringify(value, null, 2);
+  if (json === undefined) throw new TypeError(`cannot write ${path}: the value is not JSON-serializable`);
+  await writeFileAtomic(path, `${json}\n`);
 }
 
 /**

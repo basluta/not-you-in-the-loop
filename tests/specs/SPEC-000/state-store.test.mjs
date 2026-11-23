@@ -181,3 +181,99 @@ test('active iteration round-trips and clears', async () => {
     await store.clearActiveIteration();
   });
 });
+
+test('isPidAlive: EPERM is alive, non-positive and out-of-range pids are not', () => {
+  assert.equal(isPidAlive(1), true, 'pid 1 belongs to root: EPERM means alive');
+  for (const pid of [0, -1, 2 ** 32, 1.5, Number.NaN]) assert.equal(isPidAlive(pid), false, String(pid));
+});
+
+test('a corrupt, empty or out-of-range lock is taken over without leftovers', async () => {
+  for (const content of ['', 'not json', '{"pid":0}', '{"pid":-1}', '{"pid":4294967296}']) {
+    await inTempDir(async (dir) => {
+      const store = createStore(dir);
+      await mkdir(store.paths.dir, { recursive: true });
+      await writeFile(store.paths.lock, content);
+      const lock = await store.acquireLock();
+      assert.equal(lock.staleTakeover, true, JSON.stringify(content));
+      assert.equal((await store.readLock())?.pid, process.pid);
+      assert.deepEqual(await readdir(store.paths.dir), ['run.lock']);
+      await lock.release();
+    });
+  }
+});
+
+test('an unreadable lock is an error, not a stale lock', async () => {
+  await inTempDir(async (dir) => {
+    const store = createStore(dir);
+    await mkdir(store.paths.lock, { recursive: true });
+    await assert.rejects(store.acquireLock(), (/** @type {any} */ e) => !(e instanceof LockHeldError) && e.code === 'EISDIR');
+  });
+});
+
+test('release is idempotent and never deletes another acquisition', async () => {
+  await inTempDir(async (dir) => {
+    const store = createStore(dir);
+    const first = await store.acquireLock();
+    await first.release();
+    const second = await store.acquireLock();
+    await first.release();
+    assert.equal(existsSync(store.paths.lock), true, 'a stale release handle must not remove the new lock');
+    await writeFile(store.paths.lock, JSON.stringify({ pid: process.pid + 1, startedAt: 'x', token: 'other' }));
+    await second.release();
+    assert.equal(existsSync(store.paths.lock), true, 'a lock owned by someone else is left alone');
+  });
+});
+
+test('concurrent acquisitions: exactly one wins', async () => {
+  await inTempDir(async (dir) => {
+    await mkdir(join(dir, '.nyitl'), { recursive: true });
+    await writeFile(join(dir, '.nyitl', 'run.lock'), JSON.stringify({ pid: 2147483646, startedAt: 'dead' }));
+    const results = await Promise.allSettled(Array.from({ length: 6 }, () => createStore(dir).acquireLock()));
+    const won = results.filter((r) => r.status === 'fulfilled');
+    assert.equal(won.length, 1);
+    assert.ok(results.filter((r) => r.status === 'rejected').every((r) => /** @type {any} */ (r).reason instanceof LockHeldError));
+  });
+});
+
+test('control.json: corrupt content is null and nothing is left behind', async () => {
+  await inTempDir(async (dir) => {
+    const store = createStore(dir);
+    await mkdir(store.paths.dir, { recursive: true });
+    for (const bad of ['not json', '123', '{}', '{"command":"pause"}']) {
+      await writeFile(store.paths.control, bad);
+      assert.equal(await store.consumeControl(), null, bad);
+      assert.deepEqual(await readdir(store.paths.dir), [], bad);
+    }
+    await store.writeControl('pause');
+    const [a, b] = await Promise.all([store.consumeControl(), store.consumeControl()]);
+    assert.equal([a, b].filter(Boolean).length, 1);
+  });
+});
+
+test('receipts with unusual padding are still found; a first paused receipt leaves last-receipt absent', async () => {
+  await inTempDir(async (dir) => {
+    const store = createStore(dir);
+    await store.writeReceipt(receipt({ iteration: 1, verdict: 'paused' }));
+    assert.equal(existsSync(store.paths.lastReceipt), false);
+    await writeJsonAtomic(join(store.paths.receipts('SPEC-001'), '7.json'), receipt({ iteration: 7, verdict: 'fail', failureSignature: 'seven' }));
+    await writeJsonAtomic(join(store.paths.receipts('SPEC-001'), '00012.json'), receipt({ iteration: 12, verdict: 'fail', failureSignature: 'twelve' }));
+    assert.equal((await store.latestMachineReceipt('SPEC-001', 1))?.failureSignature, 'twelve');
+  });
+});
+
+test('atomic JSON refuses unserializable values and cleans up a failed rename', async () => {
+  await inTempDir(async (dir) => {
+    await assert.rejects(writeJsonAtomic(join(dir, 'u.json'), undefined), TypeError);
+    assert.equal(existsSync(join(dir, 'u.json')), false);
+    await mkdir(join(dir, 'target', 'occupied'), { recursive: true });
+    await assert.rejects(writeFileAtomic(join(dir, 'target'), 'x'));
+    assert.deepEqual(await readdir(dir), ['target']);
+  });
+});
+
+test('newState records goal and branch', () => {
+  const s = newState({ goalId: 'G-9', branch: 'nyitl/G-9', runOptions: { goalPath: 'g', targetSpec: null, adapter: null, maxIterations: null, maxUsd: null } });
+  assert.equal(s.goalId, 'G-9');
+  assert.equal(s.branch, 'nyitl/G-9');
+  assert.equal(s.breakerReason, null);
+});
