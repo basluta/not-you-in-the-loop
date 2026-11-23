@@ -1,0 +1,4 @@
+import { readFileSync } from 'node:fs';
+
+/** @type {string} The version of the root package. */
+export const version = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).version;
