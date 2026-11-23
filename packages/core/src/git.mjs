@@ -1,5 +1,6 @@
-// Git wrapper and repository helpers. Every call adds `-c core.quotepath=false`
-// and GIT_TERMINAL_PROMPT=0; path lists are read with `-z`.
+// Git wrapper and repository helpers. Every call adds `-c core.quotepath=false`,
+// disables core.fsmonitor (a command the repository config could point at agent
+// code) and sets GIT_TERMINAL_PROMPT=0; path lists are read with `-z`.
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
@@ -32,7 +33,7 @@ export class GitError extends Error {
  */
 export function git(repoRoot, args, opts = {}) {
   return new Promise((resolvePromise, reject) => {
-    const child = spawn('git', ['-c', 'core.quotepath=false', ...args], {
+    const child = spawn('git', ['-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', ...args], {
       cwd: repoRoot,
       env: { ...process.env, ...opts.env, GIT_TERMINAL_PROMPT: '0' },
       stdio: ['pipe', 'pipe', 'pipe'],

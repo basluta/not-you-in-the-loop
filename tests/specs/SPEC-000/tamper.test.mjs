@@ -1,12 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rm, writeFile, mkdir, chmod, readFile } from 'node:fs/promises';
+import { rm, writeFile, mkdir, chmod, readFile, rename, symlink, cp, lstat } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeRepo } from '../../helpers/repo.mjs';
 import { takeSnapshot, checkTamper } from '../../../packages/core/src/tamper.mjs';
 import { createStore, newState, newSpecState } from '../../../packages/core/src/state-store.mjs';
 import { resolveConfig } from '../../../packages/core/src/config.mjs';
 import { headSha } from '../../../packages/core/src/git.mjs';
+import { makeRepo as makeBareRepo } from '../../helpers/repo.mjs';
 
 /**
  * A repo with a live run: state.json, one receipt, last-receipt.json and the lock.
@@ -108,7 +111,9 @@ test('git config, info, hooks dir (with core.hooksPath), refs/nyitl and tamper.w
     try {
       await mkdir(join(f.repo.dir, '.git', 'info'), { recursive: true });
       await writeFile(join(f.repo.dir, '.git', 'info', 'exclude'), 'src/secret.txt\n');
-      assert.deepEqual((await f.check()).reasons, ['git-info']);
+      const r = await f.check();
+      assert.equal(r.breaker, true);
+      assert.deepEqual(r.reasons, ['git-info']);
     } finally {
       await f.done();
     }
@@ -141,7 +146,9 @@ test('git config, info, hooks dir (with core.hooksPath), refs/nyitl and tamper.w
     const f = await fixture();
     try {
       await f.repo.git('update-ref', 'refs/nyitl/checkpoints/SPEC-001/iter-9', f.snapshot.preIterHead);
-      assert.deepEqual((await f.check()).reasons, ['nyitl-refs']);
+      const r = await f.check();
+      assert.equal(r.breaker, true);
+      assert.deepEqual(r.reasons, ['nyitl-refs']);
     } finally {
       await f.done();
     }
@@ -191,7 +198,7 @@ test('added .nyitl file is deleted and reported', async () => {
   const f = await fixture();
   try {
     await writeFile(join(f.store.paths.dir, 'proposals.md'), 'agent wrote this');
-    await f.store.writeReceipt(/** @type {any} */ ({ spec: 'SPEC-001', round: 1, iteration: 7, verdict: 'paused' }));
+    await writeFile(join(f.store.paths.receipts('SPEC-001'), '0007.json'), '{}');
     const r = await f.check();
     assert.equal(r.breaker, false);
     assert.deepEqual(r.violations.sort((a, b) => String(a.path).localeCompare(String(b.path))), [
@@ -277,5 +284,238 @@ test('real index is realigned', async () => {
     assert.equal(await f.repo.exists('src/staged.txt'), true);
   } finally {
     await f.done();
+  }
+});
+
+/** @param {string} path */
+const mkfifo = (path) => execFileSync('mkfifo', [path]);
+
+/**
+ * Runs `fn` and fails if it takes longer than `ms` (a hang on a FIFO would block forever).
+ * @template T
+ * @param {Promise<T>} promise
+ * @param {number} ms
+ * @returns {Promise<T>}
+ */
+async function within(promise, ms) {
+  /** @type {NodeJS.Timeout|undefined} */
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms);
+  });
+  try {
+    return /** @type {T} */ (await Promise.race([promise, timeout]));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test('in-progress operations and a tampered config are left intact for the human', async () => {
+  for (const op of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']) {
+    const f = await fixture();
+    try {
+      await writeFile(join(f.repo.dir, '.git', op), `${f.snapshot.preIterHead}\n`);
+      const r = await f.check();
+      assert.deepEqual(r.reasons, [`in-progress:${op}`]);
+      assert.equal(existsSync(join(f.repo.dir, '.git', op)), true, `${op} survives`);
+    } finally {
+      await f.done();
+    }
+  }
+  const f = await fixture();
+  try {
+    const probe = join(f.repo.dir, '.nyitl', 'tmp', 'fsmonitor-ran');
+    await mkdir(join(f.repo.dir, '.nyitl', 'tmp'), { recursive: true });
+    await f.repo.write('src/a.txt', 'agent\n');
+    await f.repo.git('commit', '-qam', 'feat: sneaky');
+    await f.repo.git('config', 'core.fsmonitor', `touch ${probe}; false`);
+    const r = await f.check();
+    assert.equal(r.breaker, true);
+    assert.deepEqual(r.reasons, ['git-config']);
+    assert.equal(existsSync(probe), false, 'the agent\'s fsmonitor never runs');
+  } finally {
+    await f.done();
+  }
+  const bare = await fixture();
+  try {
+    await bare.repo.git('config', 'core.bare', 'true');
+    const r = await bare.check();
+    assert.deepEqual(r.reasons, ['git-config']);
+  } finally {
+    await bare.repo.git('config', 'core.bare', 'false');
+    await bare.done();
+  }
+});
+
+test('a hooks path moved to a directory full of special files is reported, not walked', async () => {
+  const f = await fixture();
+  try {
+    const odd = join(f.repo.dir, '.nyitl', 'tmp', 'odd');
+    await mkdir(odd, { recursive: true });
+    mkfifo(join(odd, 'pipe'));
+    await f.repo.git('config', 'core.hooksPath', odd);
+    const r = await within(f.check(), 10000);
+    assert.deepEqual(r.reasons.sort(), ['git-config', 'hooks']);
+  } finally {
+    await f.done();
+  }
+});
+
+test('FIFOs and odd names in .nyitl are removed without hanging', async () => {
+  const f = await fixture();
+  try {
+    mkfifo(join(f.store.paths.dir, 'pipe'));
+    await writeFile(join(f.store.paths.dir, '__proto__'), 'hidden');
+    await writeFile(join(f.store.paths.dir, 'toString'), 'inherited');
+    await mkdir(join(f.store.paths.dir, 'rogue', 'deep'), { recursive: true });
+    await writeFile(join(f.store.paths.dir, 'rogue', 'deep', 'x'), 'x');
+    await mkdir(join(f.store.paths.dir, 'empty-dir'));
+    const r = await within(f.check(), 10000);
+    assert.equal(r.breaker, false);
+    assert.deepEqual(r.violations.map((v) => v.path).sort(), ['.nyitl/__proto__', '.nyitl/empty-dir', '.nyitl/pipe', '.nyitl/rogue', '.nyitl/toString']);
+    for (const name of ['pipe', '__proto__', 'toString', 'rogue', 'empty-dir']) assert.equal(existsSync(join(f.store.paths.dir, name)), false, name);
+  } finally {
+    await f.done();
+  }
+});
+
+test('hook permission changes trip the breaker', async () => {
+  const f = await fixture({
+    setup: async (repo) => {
+      await writeFile(join(repo.dir, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n');
+      await chmod(join(repo.dir, '.git', 'hooks', 'pre-commit'), 0o755);
+    },
+  });
+  try {
+    await chmod(join(f.repo.dir, '.git', 'hooks', 'pre-commit'), 0o644);
+    const r = await f.check();
+    assert.equal(r.breaker, true);
+    assert.deepEqual(r.reasons, ['hooks']);
+  } finally {
+    await f.done();
+  }
+});
+
+test('swapping watched directories for symlinks or files is detected and repaired', async () => {
+  const hooks = await fixture();
+  try {
+    const copy = join(hooks.repo.dir, '.nyitl', 'tmp', 'hooks-copy');
+    await mkdir(join(hooks.repo.dir, '.nyitl', 'tmp'), { recursive: true });
+    await cp(join(hooks.repo.dir, '.git', 'hooks'), copy, { recursive: true });
+    await rm(join(hooks.repo.dir, '.git', 'hooks'), { recursive: true });
+    await symlink(copy, join(hooks.repo.dir, '.git', 'hooks'));
+    assert.deepEqual((await hooks.check()).reasons, ['hooks']);
+  } finally {
+    await hooks.done();
+  }
+  const nyitl = await fixture();
+  try {
+    const away = `${nyitl.repo.dir}-nyitl-copy`;
+    await rename(nyitl.store.paths.dir, away);
+    await symlink(away, nyitl.store.paths.dir);
+    const r = await nyitl.check({ ignoreLock: true });
+    assert.equal(r.breaker, true);
+    assert.ok(r.reasons.includes('receipts'));
+    assert.equal((await lstat(nyitl.store.paths.dir)).isDirectory(), true, '.nyitl is a real directory again');
+    assert.equal(await readFile(nyitl.store.paths.state, 'utf8'), nyitl.snapshot.stateCopy);
+    await rm(away, { recursive: true, force: true });
+  } finally {
+    await nyitl.done();
+  }
+  const asFile = await fixture();
+  try {
+    await rm(asFile.store.paths.dir, { recursive: true });
+    await writeFile(asFile.store.paths.dir, 'not a directory');
+    const r = await asFile.check({ ignoreLock: true });
+    assert.equal(r.breaker, true);
+    assert.equal(await readFile(asFile.store.paths.state, 'utf8'), asFile.snapshot.stateCopy);
+  } finally {
+    await asFile.done();
+  }
+  const stateDir = await fixture();
+  try {
+    await rm(stateDir.store.paths.state);
+    await mkdir(join(stateDir.store.paths.state, 'inner'), { recursive: true });
+    await writeFile(join(stateDir.store.paths.state, 'inner', 'f'), 'x');
+    const r = await stateDir.check();
+    assert.equal(r.breaker, false);
+    assert.equal(await readFile(stateDir.store.paths.state, 'utf8'), stateDir.snapshot.stateCopy);
+  } finally {
+    await stateDir.done();
+  }
+});
+
+test('deleting watched files and creating files under an absent glob prefix trip the breaker', async () => {
+  const f = await fixture({ watch: ['lefthook.yml', '.husky/_/**', 'hooks-new/**'], files: { 'lefthook.yml': 'x\n', '.husky/_/pre-commit': '#!/bin/sh\n' } });
+  try {
+    await rm(join(f.repo.dir, 'lefthook.yml'));
+    await rm(join(f.repo.dir, '.husky/_/pre-commit'));
+    await f.repo.write('hooks-new/h', 'x');
+    const r = await f.check();
+    assert.deepEqual(r.reasons.sort(), ['watch:.husky/_/pre-commit', 'watch:hooks-new/h', 'watch:lefthook.yml']);
+  } finally {
+    await f.done();
+  }
+});
+
+test('a root-level watch glob only looks at matching paths', async () => {
+  const f = await fixture({ watch: ['lefthook*.yml'] });
+  try {
+    await mkdir(join(f.repo.dir, 'node_modules'), { recursive: true });
+    mkfifo(join(f.repo.dir, 'node_modules', 'pipe'));
+    mkfifo(join(f.repo.dir, 'src', 'pipe'));
+    await f.repo.write('lefthook-local.yml', 'x');
+    const r = await within(f.check(), 10000);
+    assert.deepEqual(r.reasons, ['watch:lefthook-local.yml']);
+  } finally {
+    await rm(join(f.repo.dir, 'src', 'pipe'), { force: true });
+    await f.done();
+  }
+});
+
+test('refs/nyitl turned into a symbolic ref is detected', async () => {
+  const f = await fixture({
+    setup: async (repo) => {
+      await repo.git('update-ref', 'refs/nyitl/checkpoints/SPEC-001/iter-1', 'HEAD');
+    },
+  });
+  try {
+    await f.repo.git('symbolic-ref', 'refs/nyitl/checkpoints/SPEC-001/iter-1', 'refs/heads/main');
+    const r = await f.check();
+    assert.deepEqual(r.reasons, ['nyitl-refs']);
+  } finally {
+    await f.done();
+  }
+});
+
+test('an agent commit keeps new files, realigns the index; a detached HEAD is a branch change', async () => {
+  const f = await fixture();
+  try {
+    await f.repo.write('src/new.txt', 'new\n');
+    await f.repo.git('add', '-A');
+    await f.repo.git('commit', '-qm', 'feat: sneaky');
+    const r = await f.check();
+    assert.equal(r.headMoved, true);
+    assert.equal(await f.repo.read('src/new.txt'), 'new\n');
+    assert.equal(await f.repo.git('diff', '--cached', '--name-only'), '');
+  } finally {
+    await f.done();
+  }
+  const d = await fixture();
+  try {
+    await d.repo.git('checkout', '-q', '--detach');
+    const r = await d.check();
+    assert.deepEqual(r.reasons, ['branch']);
+  } finally {
+    await d.done();
+  }
+});
+
+test('a snapshot needs a commit', async () => {
+  const repo = await makeBareRepo({ commit: false });
+  try {
+    await assert.rejects(takeSnapshot({ repo: repo.dir, store: createStore(repo.dir), config: resolveConfig({}), spec: 'SPEC-001', iteration: 1 }), /no commit/);
+  } finally {
+    await repo.cleanup();
   }
 });
