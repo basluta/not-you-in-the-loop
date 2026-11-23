@@ -195,7 +195,7 @@ The parser returns `{ frontmatter, requirements: [{ id, kind, text, tracedTo }],
 
 `nyitl.config.mjs` at the project root exports:
 - `builder` — adapter and options; default `claude`.
-- `auditor` — adapter and model. The core already passes it to the auditor stub, and SPEC-001 uses it.
+- `auditor` — adapter, model and `timeout_ms` (default 10 min). The core already passes it to the auditor stub, and SPEC-001 uses it.
 - `paths` — `specs` (default `specs/`) and `constitution` (default `<specs>/constitution.md`).
 - `context.files` — existing project rules (e.g. `AGENTS.md`, `CLAUDE.md`). They are added to the prompt; `init` detects them.
 - `verify` — default commands and `timeout_ms` (default 10 min). `{base}` expands to the spec's base SHA.
@@ -220,7 +220,7 @@ The parser returns `{ frontmatter, requirements: [{ id, kind, text, tracedTo }],
 | Per spec | CLI `--max-iterations` > `spec.budget` > `config.budget` > built-in | `max_iterations: 8`, `max_tokens: 500000`, `max_usd: 10`, `stall_limit: 3`, `iteration_timeout_ms: 1200000` |
 | Per goal (cumulative) | CLI `--max-usd` > `GOAL.json.budget` > `config.goalBudget` | unlimited |
 
-**Gate contract.** A gate has the shape `{ name, run(ctx) → Promise<{ status: 'pass'|'fail'|'skip', details, output?, usage? }> }`. Its `ctx` is `{ repoRoot, spec, config, constitution, changedFiles, baseSha, preIterHead, round, reopenFeedback, signal, fullDiff() }`:
+**Gate contract.** A gate has the shape `{ name, run(ctx) → Promise<{ status: 'pass'|'fail'|'skip', details, output?, usage? }> }`. Its `ctx` is `{ repoRoot, spec, config, constitution, changedFiles, baseSha, preIterHead, round, reopenFeedback, builder, signal, fullDiff() }`, where `builder` is the effective `{ adapter, model }` after CLI overrides:
 - `constitution` is its text.
 - `changedFiles` is an `Array<{ status, path, oldPath? }>` for the current iteration.
 - `round` and `reopenFeedback` come from `state.json` (5.7). In round 2 and later, the auditor uses them to check that the round addresses what the human rejected.
@@ -229,8 +229,9 @@ The parser returns `{ frontmatter, requirements: [{ id, kind, text, tracedTo }],
 
 ### 5.3 Adapters
 
-**Contract.** `run({ prompt, cwd, signal, timeoutMs, verifyCommands }) → { exitCode, timedOut, stdoutTail, stderrTail, usage }`:
+**Contract.** `run({ prompt, cwd, signal, timeoutMs, verifyCommands }) → { exitCode, timedOut, stdoutTail, stderrTail, usage, resultText }`:
 - `verifyCommands` are expanded with `{base}`.
+- `resultText` is the model's final text, unwrapped from the CLI's JSON envelope. That envelope is parsed from the full stdout, never from the truncated tail.
 - `usage` is `{ inputTokens, outputTokens, cacheTokens, costUsd }`; every field is `number | null`.
 
 **Common rules:**
@@ -460,7 +461,12 @@ It then asks for `pass`, `fail` or `skip`. `fail` requires a non-empty note; `pa
    - The config's default trailers are added; the spec's own trailers are not, since they describe the feature commit.
 4. Write the verification receipt to `.nyitl/receipts/<S>/verification-<r>.json`: `{ spec, kind: "human-verification", round: r, verdict, note, by, at, commit, reopened }`. The note is stored verbatim, unwrapped. A round receives at most one verdict, so the file name is unique and rewriting it is idempotent. It never becomes `last-receipt.json`.
 5. In **one** atomic `state.json` write:
-   - on `fail`, for `S` and each spec in `reopened`: `round` goes up by one; `roundStart` becomes the current `{ iterations, tokens, costUsd }`; `baseSha` is cleared, so the next run sets it to the current `HEAD`; `stallCount` and `lastFailureSignature` are reset; `{ spec: S, round: r, note }` is appended to `reopenFeedback`;
+   - on `fail`, for `S` and each spec in `reopened`:
+     - `round` goes up by one;
+     - `roundStart` becomes the current `{ iterations, tokens, costUsd }`;
+     - `baseSha` and `builtCommit` are cleared; the next run sets `baseSha` to the current `HEAD`;
+     - `roundNullUsage`, `stallCount` and `lastFailureSignature` are reset;
+     - `{ spec: S, round: r, note }` is appended to `reopenFeedback`;
    - on `fail`, the same `{ spec: S, round: r, note }` is also appended to the `reopenFeedback` of every goal spec that is already `ready` in round 2 or later and depends on `S`, without bumping its round again. This covers diamond dependencies;
    - clear `verifying` and update the goal status.
 6. Call `onSpecVerified`.
@@ -544,19 +550,21 @@ When no spec is runnable, the runner stops, says why, and sets the goal state:
   mode: "autonomous" | "manual",   // manual: reserved for SPEC-002
   status: "idle" | "running" | "paused" | "breaker" | "awaiting-verification" | "done" | "failed",
   breakerReason, currentSpec, runOptions,
-  closing,                          // { spec, preCloseHead } while a spec closure is in progress
+  closing,                          // { spec, preCloseHead, iteration } while a spec closure is in progress
   verifying,                        // { spec, round, verdict, note, by, reopened, preVerifyHead } while a verdict is being recorded
   specs: { [id]: {
     status, round, roundStart, baseSha,
     iterations, tokens, costUsd,     // cumulative across rounds
+    roundNullUsage,                  // { tokens, costUsd }: iterations of this round with unknown usage
     stallCount, lastFailureSignature,
-    reopenFeedback                   // Array<{ spec, round, note }>
+    reopenFeedback,                  // Array<{ spec, round, note }>
+    builtCommit                      // the final commit of the latest closure; cleared on reopen
   } },
   totals
 }
 ```
 
-A spec entry starts with `round: 1`, `roundStart: { iterations: 0, tokens: 0, costUsd: 0 }` and `reopenFeedback: []`.
+A spec entry starts with `round: 1`, `roundStart: { iterations: 0, tokens: 0, costUsd: 0 }`, `roundNullUsage: { tokens: 0, costUsd: 0 }`, `reopenFeedback: []` and `builtCommit: null`. A usage trailer reads `unknown` when every iteration of the round reported it as unknown, and `<sum> (partial)` when some did.
 
 `watcherPid` is reserved for SPEC-002.
 
