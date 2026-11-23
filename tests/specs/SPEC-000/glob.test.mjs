@@ -55,3 +55,60 @@ test('case-sensitive unless asked', () => {
   assert.equal(matchAny(['Src/**'], 'src/a'), false);
   assert.equal(matchAny(['Src/**'], 'src/a', { caseInsensitive: true }), true);
 });
+
+test('** and * match newlines and astral characters inside names', () => {
+  assert.equal(matchAny(['.nyitl/**'], '.nyitl/a\nb'), true);
+  assert.equal(matchAny(['specs/**'], 'specs/x\ny.md'), true);
+  assert.equal(matchAny(['a/**/b'], 'a/x\ny/b'), true);
+  assert.equal(matchAny(['**'], 'a b'), true);
+  assert.equal(matchAny(['?'], '🚀'), true);
+  assert.equal(matchAny(['??'], '🚀'), false);
+});
+
+test('** inside a segment acts like * and never crosses /', () => {
+  assert.equal(matchAny(['a**b'], 'axb'), true);
+  assert.equal(matchAny(['a**b'], 'a/b'), false);
+  assert.equal(matchAny(['a/**b'], 'a/x/b'), false);
+  assert.equal(matchAny(['**/b.mjs'], 'x/y/b.mjs'), true);
+  assert.equal(matchAny(['**/b.mjs'], 'xb.mjs'), false);
+  assert.equal(matchAny(['a/**'], 'a'), false);
+});
+
+test('brackets are literal, not character classes', () => {
+  assert.equal(matchAny(['a[0-9].mjs'], 'a[0-9].mjs'), true);
+  assert.equal(matchAny(['a[0-9].mjs'], 'a5.mjs'), false);
+});
+
+test('rejects non-canonical and backslash patterns', () => {
+  for (const p of ['', './specs/**', 'specs/./a.md', 'specs//a.md', 'specs/', 'a\\b', '\\abs', '..\\x']) {
+    assert.throws(() => validatePattern(p), GlobError, JSON.stringify(p));
+  }
+  assert.doesNotThrow(() => validatePattern('a..b.mjs'));
+  assert.doesNotThrow(() => validatePattern('..env'));
+});
+
+test('rejects empty, non-string and non-canonical paths', () => {
+  for (const p of ['', './AGENTS.md', 'specs/./a.md', 'specs//a.md', 'AGENTS.md/']) {
+    assert.throws(() => matchAny(['**'], p), GlobError, JSON.stringify(p));
+  }
+  assert.throws(() => matchAny(['**'], /** @type {any} */ (3)), GlobError);
+  assert.equal(matchAny(['**'], 'a..b.mjs'), true);
+  assert.equal(matchAny(['*'], 'back\\slash'), true);
+});
+
+test('every pattern is validated, even after a match', () => {
+  assert.throws(() => matchAny(['src/**', 'a/{b,c}'], 'src/a.mjs'), GlobError);
+  assert.throws(() => matchAny(['**', '../x'], 'a'), GlobError);
+});
+
+test('repeated wildcards do not backtrack catastrophically', () => {
+  const started = Date.now();
+  assert.equal(matchAny(['*'.repeat(40) + 'b'], 'a'.repeat(40)), false);
+  assert.equal(matchAny([Array(30).fill('**').join('/') + '/z'], 'a/'.repeat(30) + 'y'), false);
+  assert.ok(Date.now() - started < 1000);
+});
+
+test('case-sensitive matching is unaffected by an earlier case-insensitive call', () => {
+  assert.equal(matchAny(['Docs/**'], 'docs/a', { caseInsensitive: true }), true);
+  assert.equal(matchAny(['Docs/**'], 'docs/a'), false);
+});

@@ -12,22 +12,32 @@ export class GlobError extends Error {
 /** @type {Map<string, RegExp>} */
 const cache = new Map();
 
+const CACHE_MAX = 1024;
+
 /**
- * @param {string} p
+ * Accepts only canonical repo-relative paths: no leading `/`, no drive letter,
+ * and no empty, `.` or `..` segments.
+ * @param {unknown} p
  * @param {string} what
+ * @returns {asserts p is string}
  */
 function checkRelative(p, what) {
+  if (typeof p !== 'string' || p === '') throw new GlobError(`a ${what} must be a non-empty string`);
   if (p.startsWith('/') || /^[A-Za-z]:/.test(p)) throw new GlobError(`absolute ${what} is not allowed: ${p}`);
-  if (p.split('/').includes('..')) throw new GlobError(`'..' is not allowed in a ${what}: ${p}`);
+  for (const seg of p.split('/')) {
+    if (seg === '..') throw new GlobError(`'..' is not allowed in a ${what}: ${p}`);
+    if (seg === '' || seg === '.') throw new GlobError(`a ${what} must be canonical (no '//', './' or trailing '/'): ${p}`);
+  }
 }
 
 /**
- * Throws a GlobError when the pattern is absolute, climbs with `..` or uses braces.
+ * Throws a GlobError when the pattern is not canonical and relative, or uses
+ * backslashes or braces.
  * @param {string} pattern
  */
 export function validatePattern(pattern) {
-  if (typeof pattern !== 'string' || pattern === '') throw new GlobError('a glob pattern must be a non-empty string');
   checkRelative(pattern, 'pattern');
+  if (pattern.includes('\\')) throw new GlobError(`backslashes are not allowed in glob patterns: ${pattern}`);
   if (/[{}]/.test(pattern)) throw new GlobError(`braces are not supported in glob patterns: ${pattern}`);
 }
 
@@ -41,7 +51,8 @@ function compile(pattern, caseInsensitive) {
   const hit = cache.get(key);
   if (hit) return hit;
   validatePattern(pattern);
-  const segments = pattern.split('/');
+  // Adjacent `**` segments and runs of `*` add nothing but backtracking.
+  const segments = pattern.split('/').filter((seg, i, all) => !(seg === '**' && all[i - 1] === '**'));
   let src = '';
   segments.forEach((seg, i) => {
     const last = i === segments.length - 1;
@@ -49,14 +60,16 @@ function compile(pattern, caseInsensitive) {
       src += last ? '.*' : '(?:.*/)?';
       return;
     }
-    for (const ch of seg) {
+    for (const ch of seg.replace(/\*+/g, '*')) {
       if (ch === '*') src += '[^/]*';
       else if (ch === '?') src += '[^/]';
       else src += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }
     if (!last) src += '/';
   });
-  const re = new RegExp(`^${src}$`, caseInsensitive ? 'i' : '');
+  // `s`: names may contain newlines; `u`: `?` is one code point.
+  const re = new RegExp(`^${src}$`, caseInsensitive ? 'isu' : 'su');
+  if (cache.size >= CACHE_MAX) cache.delete(/** @type {string} */ (cache.keys().next().value));
   cache.set(key, re);
   return re;
 }
@@ -71,5 +84,6 @@ function compile(pattern, caseInsensitive) {
 export function matchAny(patterns, path, opts = {}) {
   checkRelative(path, 'path');
   const ci = Boolean(opts.caseInsensitive);
-  return patterns.some((p) => compile(p, ci).test(path));
+  const compiled = patterns.map((p) => compile(p, ci));
+  return compiled.some((re) => re.test(path));
 }
