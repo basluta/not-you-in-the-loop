@@ -33,3 +33,5 @@ export { runSideEffectsGate } from './gates/side-effects.mjs';
 export { dbGate } from './gates/db.mjs';
 export { auditorGate } from './gates/auditor.mjs';
 export { runCustomGates } from './gates/custom.mjs';
+export { createPauseController } from './pause.mjs';
+export { runIteration } from './loop-engine.mjs';

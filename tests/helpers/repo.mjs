@@ -7,6 +7,7 @@ import { mkdtemp, realpath, writeFile, readFile, mkdir, rm, access } from 'node:
 import { writeFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const run = promisify(execFile);
 
@@ -83,4 +84,47 @@ export async function makeRepo({ files = {}, commit = true } = {}) {
     await repo.git('commit', '-q', '-m', 'chore: initial commit');
   }
   return repo;
+}
+
+export const FAKE_BUILDER = fileURLToPath(new URL('./fake-builder.mjs', import.meta.url));
+
+/**
+ * @typedef {TestRepo & {scenarioPath: string, setScenario: (scenario: object) => Promise<void>}} TestProject
+ */
+
+/**
+ * A committed nyitl project: constitution, specs, GOAL.json and a
+ * nyitl.config.mjs whose builder is the fake builder. The scenario file lives
+ * outside the repository.
+ * @param {{specs: string[], goal?: {id: string, specs: string[], budget?: object, title?: string}, config?: Record<string, unknown>, scenario: object, files?: Record<string, string|Buffer>}} opts
+ * @returns {Promise<TestProject>}
+ */
+export async function makeProject({ specs, goal, config = {}, scenario, files = {} }) {
+  const scenarioDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-scenario-')));
+  const scenarioPath = join(scenarioDir, 'scenario.json');
+  await writeFile(scenarioPath, JSON.stringify(scenario));
+  /** @type {Record<string, string|Buffer>} */
+  const all = { 'specs/constitution.md': '# Constitution\n\nWrite small, tested changes.\n' };
+  const ids = specs.map((text) => {
+    const id = /^id: (SPEC-\d{3})$/m.exec(text)?.[1];
+    if (!id) throw new Error('makeProject: a spec text has no id line');
+    all[`specs/${id}.md`] = text;
+    return id;
+  });
+  all['specs/GOAL.json'] = `${JSON.stringify(goal ?? { id: 'GOAL-test', specs: ids }, null, 2)}\n`;
+  const builder = { adapter: 'command', options: { argv: [process.execPath, FAKE_BUILDER, scenarioPath] } };
+  all['nyitl.config.mjs'] = `export default ${JSON.stringify({ builder, ...config }, null, 2)};\n`;
+  const repo = await makeRepo({ files: { ...all, ...files } });
+  return {
+    ...repo,
+    scenarioPath,
+    async setScenario(next) {
+      await writeFile(scenarioPath, JSON.stringify(next));
+      await rm(`${scenarioPath}.count`, { force: true });
+    },
+    async cleanup() {
+      await repo.cleanup();
+      await rm(scenarioDir, { recursive: true, force: true });
+    },
+  };
 }
