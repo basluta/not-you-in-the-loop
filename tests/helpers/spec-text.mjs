@@ -5,7 +5,7 @@
  * @param {object} [o]
  * @param {string} [o.id]
  * @param {string} [o.title]
- * @param {string} [o.kind]
+ * @param {string|null} [o.kind] `null` omits the field.
  * @param {string|null} [o.status]
  * @param {any} [o.allow]
  * @param {any} [o.deny]
@@ -44,7 +44,8 @@ export function specText(o = {}) {
   } = o;
   const j = JSON.stringify;
   const num = /^SPEC-(\d{3})$/.exec(id)?.[1] ?? '001';
-  const fm = ['---', `id: ${id}`, `title: ${j(title)}`, `kind: ${kind}`];
+  const fm = ['---', `id: ${id}`, `title: ${j(title)}`];
+  if (kind !== null) fm.push(`kind: ${kind}`);
   if (status !== null) fm.push(`status: ${status}`);
   if (dependsOn.length) fm.push(`depends_on: ${j(dependsOn)}`);
   if (contextFiles.length) fm.push(`context_files: ${j(contextFiles)}`);
@@ -68,5 +69,6 @@ export function specText(o = {}) {
   }
   if (extraBody) body.push('', extraBody);
   body.push('');
-  return [...fm, ...body].join(eol);
+  // Embedded newlines (multi-line objective or extra body) follow `eol` too.
+  return [...fm, ...body].join('\n').replace(/\n/g, eol);
 }

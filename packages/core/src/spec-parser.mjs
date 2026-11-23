@@ -36,7 +36,7 @@ const STATUS_LINE = /^(status:\s*)(['"]?)([a-z]+)\2(\s*(?:#.*)?)$/;
  * @param {string} text
  */
 function splitFrontmatter(text) {
-  const stripped = text.startsWith('﻿') ? text.slice(1) : text;
+  const stripped = text.startsWith('\uFEFF') ? text.slice(1) : text;
   /** @type {'\n'|'\r\n'} */
   const eol = stripped.includes('\r\n') ? '\r\n' : '\n';
   const lines = stripped.replace(/\r\n/g, '\n').split('\n');
@@ -122,7 +122,8 @@ function checkFrontmatter(raw, err) {
     deny: stringList(scopeObj.deny, 'scope.deny', true),
     locked: stringList(scopeObj.locked, 'scope.locked', true),
   };
-  if (kind === 'task' && status !== undefined && status !== 'draft' && scope.allow.length === 0) {
+  const allowWellTyped = isObject(scopeRaw) && (scopeObj.allow === undefined || scopeObj.allow === null || Array.isArray(scopeObj.allow));
+  if (kind === 'task' && status !== undefined && status !== 'draft' && allowWellTyped && scope.allow.length === 0) {
     err('scope.allow', 'scope.allow must list at least one path once the spec is not a draft');
   }
 
@@ -166,6 +167,33 @@ function checkFrontmatter(raw, err) {
 }
 
 /**
+ * Marks the lines that belong to fenced code blocks (``` or ~~~, CommonMark
+ * rules), fence lines included, so examples never count as spec structure.
+ * @param {string[]} lines
+ * @returns {boolean[]}
+ */
+function fenceMask(lines) {
+  /** @type {boolean[]} */
+  const mask = [];
+  /** @type {string|null} */
+  let open = null;
+  for (const line of lines) {
+    const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open !== null) {
+      mask.push(true);
+      if (m && m[1][0] === open[0] && m[1].length >= open.length && m[2].trim() === '') open = null;
+    } else if (m && !(m[1][0] === '`' && m[2].includes('`'))) {
+      mask.push(true);
+      open = m[1];
+    } else mask.push(false);
+  }
+  return mask;
+}
+
+/** A line that starts a new Markdown block: heading, bold label, fence, list item or quote. */
+const BLOCK_START = /^(?:#|\*\*[^*]+:\*\*|\s*(?:`{3,}|~{3,})|\s*(?:[-*+]|\d+\.)\s|>)/;
+
+/**
  * @param {string} beforeShall
  * @returns {EarsKind}
  */
@@ -174,7 +202,7 @@ function classify(beforeShall) {
   const found = [];
   if (/\bWHEN\b/i.test(beforeShall)) found.push('event');
   if (/\bWHILE\b/i.test(beforeShall)) found.push('state');
-  if (/\bIF\b/i.test(beforeShall) && /\bTHEN\b/i.test(beforeShall)) found.push('unwanted');
+  if (/\bIF\b[\s\S]*\bTHEN\b/i.test(beforeShall)) found.push('unwanted');
   if (/\bWHERE\b/i.test(beforeShall)) found.push('optional');
   if (found.length === 0) return 'ubiquitous';
   return found.length === 1 ? found[0] : 'complex';
@@ -188,16 +216,18 @@ function classify(beforeShall) {
  */
 function parseRequirements(body, specNumber, err) {
   const lines = body.split('\n');
+  const fenced = fenceMask(lines);
   /** @type {Requirement[]} */
   const out = [];
   const seen = new Set();
   for (let i = 0; i < lines.length; i++) {
+    if (fenced[i]) continue;
     const m = /^\s*[-*]\s+\*\*(REQ-[^*]*)\*\*\s*(.*)$/.exec(lines[i]);
     if (!m) continue;
     const id = m[1];
     let text = m[2];
     // Indented continuation lines belong to the same list item.
-    while (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1]) && !/^\s*[-*]\s/.test(lines[i + 1])) {
+    while (i + 1 < lines.length && !fenced[i + 1] && /^\s+\S/.test(lines[i + 1]) && !/^\s*[-*]\s/.test(lines[i + 1])) {
       text += ` ${lines[++i].trim()}`;
     }
     text = text.trim();
@@ -233,19 +263,25 @@ function parseRequirements(body, specNumber, err) {
  */
 function findHumanVerification(body) {
   const lines = body.split('\n');
-  const heads = lines.flatMap((l, i) => (/^##\s+human verification\s*$/i.test(l) ? [i] : []));
+  const fenced = fenceMask(lines);
+  const heads = lines.flatMap((l, i) => (!fenced[i] && /^##\s+human verification\s*$/i.test(l) ? [i] : []));
   if (heads.length === 0) return { count: 0, section: null };
   const start = heads[0];
-  let end = lines.findIndex((l, i) => i > start && /^#{1,2}\s/.test(l));
+  let end = lines.findIndex((l, i) => i > start && !fenced[i] && /^#{1,2}\s/.test(l));
   if (end < 0) end = lines.length;
   const sectionLines = lines.slice(start, end);
+  const sectionFenced = fenced.slice(start, end);
   while (sectionLines.length && sectionLines[sectionLines.length - 1].trim() === '') sectionLines.pop();
   /** @type {string|null} */
   let objective = null;
-  const at = sectionLines.findIndex((l) => l.startsWith('**Objective:**'));
+  const at = sectionLines.findIndex((l, i) => !sectionFenced[i] && l.startsWith('**Objective:**'));
   if (at >= 0) {
     const parts = [sectionLines[at].slice('**Objective:**'.length).trim()];
-    for (let i = at + 1; i < sectionLines.length && sectionLines[i].trim() !== ''; i++) parts.push(sectionLines[i].trim());
+    for (let i = at + 1; i < sectionLines.length; i++) {
+      const l = sectionLines[i];
+      if (l.trim() === '' || sectionFenced[i] || BLOCK_START.test(l)) break;
+      parts.push(l.trim());
+    }
     objective = parts.filter(Boolean).join(' ');
   }
   const text = sectionLines.join('\n');
@@ -314,7 +350,7 @@ export function parseSpec(text, opts = {}) {
  */
 export function rewriteStatusLine(text, from, to) {
   if (!STATUSES.includes(to)) throw new SpecParseError(`cannot set status to ${JSON.stringify(to)}`, 'status');
-  const bom = text.startsWith('﻿') ? '﻿' : '';
+  const bom = text.startsWith('\uFEFF') ? '\uFEFF' : '';
   const parts = text.slice(bom.length).split(/(\r?\n)/);
   if (parts[0].trimEnd() !== '---') throw new SpecParseError('a spec must start with a --- frontmatter block', null);
   let found = -1;

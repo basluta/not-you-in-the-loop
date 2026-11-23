@@ -101,7 +101,7 @@ test('reads a multi-line objective up to the blank line', () => {
 
 test('parses CRLF and BOM input', () => {
   const lf = parseSpec(specText({ requirements: ['WHEN x, THE SYSTEM SHALL y. [core]', 'THE SYSTEM SHALL z.'] }));
-  const crlfText = '﻿' + specText({ requirements: ['WHEN x, THE SYSTEM SHALL y. [core]', 'THE SYSTEM SHALL z.'], eol: '\r\n' });
+  const crlfText = '\uFEFF' + specText({ requirements: ['WHEN x, THE SYSTEM SHALL y. [core]', 'THE SYSTEM SHALL z.'], eol: '\r\n' });
   const crlf = parseSpec(crlfText);
   assert.equal(crlf.eol, '\r\n');
   assert.equal(lf.eol, '\n');
@@ -116,7 +116,7 @@ test('rewriteStatusLine changes exactly one line', () => {
   assert.equal(out, text.replace('status: built\n', 'status: done\n'));
   assert.match(out, /\nstatus: built\n$/);
 
-  const crlf = '﻿' + specText({ status: 'built', eol: '\r\n' });
+  const crlf = '\uFEFF' + specText({ status: 'built', eol: '\r\n' });
   assert.equal(rewriteStatusLine(crlf, 'built', 'ready'), crlf.replace('status: built\r\n', 'status: ready\r\n'));
 
   const quoted = specText().replace('status: ready', 'status: "built"');
@@ -130,4 +130,98 @@ test('rewriteStatusLine changes exactly one line', () => {
 
   assert.throws(() => rewriteStatusLine(text, 'ready', 'built'), SpecParseError);
   assert.throws(() => rewriteStatusLine('no frontmatter\nstatus: built\n', 'built', 'done'), SpecParseError);
+});
+
+const BOM = String.fromCharCode(0xfeff);
+const FENCE = '`'.repeat(3);
+
+test('a BOM survives rewriteStatusLine', () => {
+  const text = BOM + specText({ status: 'built' });
+  const out = rewriteStatusLine(text, 'built', 'done');
+  assert.ok(out.startsWith(BOM));
+  assert.equal(out, text.replace('status: built', 'status: done'));
+  assert.equal(parseSpec(text).frontmatter.status, 'built');
+});
+
+test('fenced code blocks hide headings, objectives and requirements', () => {
+  const steps = ['**How I will check it:**', FENCE + 'bash', '# reset the demo repo', 'nyitl run', FENCE, 'Then TODO(human)'].join('\n');
+  assert.throws(() => parseSpec(specText({ extraBody: steps })), fieldError('humanVerification'));
+  const cleanSteps = ['**How I will check it:**', FENCE + 'bash', '# reset the demo repo', 'nyitl run', FENCE, '1. I look at the output.'].join('\n');
+  const ok = parseSpec(specText({ extraBody: cleanSteps }));
+  assert.match(ok.humanVerification?.text ?? '', /1\. I look at the output\.$/);
+
+  const example = ['## Example', '', FENCE + 'markdown', '## Human verification', '', '**Objective:** an example', '- **REQ-002-01** not a requirement', FENCE].join('\n');
+  const parsed = parseSpec(specText({ extraBody: example }));
+  assert.equal(parsed.humanVerification?.objective, 'I run it and see it work.');
+  assert.equal(parsed.requirements.length, 1);
+
+  const tilde = ['## Example', '', '~~~', '- **REQ-001-01** duplicate inside a fence', '~~~'].join('\n');
+  assert.equal(parseSpec(specText({ extraBody: tilde })).requirements.length, 1);
+});
+
+test('an empty objective does not swallow the next block', () => {
+  for (const next of ['**How I will check it:**\n1. Run it', '### Steps\n1. Run it', '1. Run it', '- run it', FENCE + '\nrun\n' + FENCE, '> quote']) {
+    const body = `## Human verification\n\n**Objective:**\n${next}`;
+    assert.throws(() => parseSpec(specText({ objective: null, extraBody: body })), fieldError('humanVerification'), next);
+  }
+});
+
+test('IF must come before THEN for an unwanted requirement', () => {
+  const { requirements } = parseSpec(specText({
+    requirements: ['After resetting, then checking if locked, THE SYSTEM SHALL continue.', 'IF it fails, THEN THE SYSTEM SHALL stop.'],
+  }));
+  assert.deepEqual(requirements.map((r) => r.kind), ['ubiquitous', 'unwanted']);
+});
+
+test('requirement errors carry the requirements field', () => {
+  assert.throws(() => parseSpec(specText({ requirements: ['The system works.'] })), fieldError('requirements'));
+  assert.throws(() => parseSpec(specText({ requirements: ['**REQ-001-1** THE SYSTEM SHALL work.'] })), fieldError('requirements'));
+  const multi = parseSpec(specText({ requirements: ['WHEN a run starts,\n  THE SYSTEM SHALL take the lock. [core]'] }));
+  assert.deepEqual(multi.requirements[0], { id: 'REQ-001-01', kind: 'event', text: 'WHEN a run starts, THE SYSTEM SHALL take the lock.', tracedTo: 'core' });
+});
+
+test('more frontmatter fields are validated and defaulted', () => {
+  assert.equal(parseSpec(specText({ kind: null })).frontmatter.kind, 'task');
+  assert.deepEqual(parseSpec(specText({ commit: {} })).frontmatter.commit, { type: 'feat', trailers: {} });
+  assert.deepEqual(parseSpec(specText({ commit: { scope: 'core' } })).frontmatter.commit, { type: 'feat', scope: 'core', trailers: {} });
+  assert.doesNotThrow(() => parseSpec(specText({ status: 'draft', allow: [] })));
+  assert.throws(() => parseSpec(specText({ allow: ['../x'] })), fieldError('scope.allow'));
+  assert.throws(() => parseSpec(specText({ locked: ['/abs'] })), fieldError('scope.locked'));
+  assert.throws(() => parseSpec(specText({ contextFiles: ['a/{b,c}'] })), fieldError('context_files'));
+  assert.throws(() => parseSpec(specText({ dependsOn: ['SPEC-1'] })), fieldError('depends_on'));
+  assert.throws(() => parseSpec(specText({ verifyTest: '' })), fieldError('verify.test'));
+  assert.throws(() => parseSpec(specText({ commit: { scope: 3 } })), fieldError('commit.scope'));
+  assert.throws(() => parseSpec(specText({ commit: { trailers: { A: 1 } } })), fieldError('commit.trailers'));
+  assert.throws(() => parseSpec(specText({ budget: { max_minutes: 3 } })), fieldError('budget.max_minutes'));
+  assert.throws(() => parseSpec(specText({ budget: { max_usd: 0 } })), fieldError('budget.max_usd'));
+});
+
+test('a wrong-typed scope gives one error, not two', () => {
+  assert.throws(() => parseSpec(specText({ allow: 'src/**' })), (/** @type {any} */ e) =>
+    e instanceof SpecParseError && e.errors.filter((/** @type {string} */ m) => m.includes('scope.allow')).length === 1);
+});
+
+test('structural errors have no field and name the file', () => {
+  assert.throws(() => parseSpec('# no frontmatter\n'), fieldError(/** @type {any} */ (null)));
+  assert.throws(() => parseSpec('---\nid: SPEC-001\n'), fieldError(/** @type {any} */ (null)));
+  assert.throws(() => parseSpec('---\nid: [unclosed\n---\n'), fieldError(/** @type {any} */ (null)));
+  assert.throws(() => parseSpec('---\n- a list\n---\n'), fieldError(/** @type {any} */ (null)));
+  assert.throws(() => parseSpec(specText({ id: 'SPEC-1' }), { path: 'specs/x.md' }), (/** @type {any} */ e) =>
+    e instanceof SpecParseError && e.message.startsWith('specs/x.md: '));
+});
+
+test('rewriteStatusLine handles single quotes and refuses bad input', () => {
+  const single = specText().replace('status: ready', "status: 'built'");
+  assert.equal(rewriteStatusLine(single, 'built', 'done'), single.replace("status: 'built'", "status: 'done'"));
+  const text = specText({ status: 'built' });
+  assert.throws(() => rewriteStatusLine(text, 'built', /** @type {any} */ ('finished')), fieldError('status'));
+  assert.throws(() => rewriteStatusLine(text.replace('status: built\n', ''), 'built', 'done'), fieldError('status'));
+  assert.throws(() => rewriteStatusLine(text, 'ready', 'done'), fieldError('status'));
+  assert.throws(() => rewriteStatusLine('---\nstatus: built\n', 'built', 'done'), fieldError(/** @type {any} */ (null)));
+  assert.throws(() => rewriteStatusLine(text.replace('status: built\n', 'status: built\nstatus: built\n'), 'built', 'done'), fieldError('status'));
+});
+
+test('specText keeps one line ending style', () => {
+  const t = specText({ eol: '\r\n', objective: 'one\ntwo', extraBody: 'a\nb' });
+  assert.equal(t.replace(/\r\n/g, '').includes('\n'), false);
 });

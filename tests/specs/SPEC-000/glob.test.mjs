@@ -60,7 +60,7 @@ test('** and * match newlines and astral characters inside names', () => {
   assert.equal(matchAny(['.nyitl/**'], '.nyitl/a\nb'), true);
   assert.equal(matchAny(['specs/**'], 'specs/x\ny.md'), true);
   assert.equal(matchAny(['a/**/b'], 'a/x\ny/b'), true);
-  assert.equal(matchAny(['**'], 'a b'), true);
+  assert.equal(matchAny(['**'], 'a\u2028b'), true);
   assert.equal(matchAny(['?'], '🚀'), true);
   assert.equal(matchAny(['??'], '🚀'), false);
 });
