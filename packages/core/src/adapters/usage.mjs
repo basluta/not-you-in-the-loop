@@ -3,6 +3,7 @@ import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { runProcess } from '../process.mjs';
+import { ConfigError } from '../config.mjs';
 
 /** @typedef {import('../types.mjs').Usage} Usage */
 /** @typedef {import('../types.mjs').AdapterRunInput} AdapterRunInput */
@@ -14,10 +15,40 @@ export function emptyUsage() {
 }
 
 /**
+ * A usage figure: a finite, non-negative number, or null.
  * @param {unknown} v
  * @returns {number|null}
  */
-export const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+export const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+
+/**
+ * `options.bypassPermissions`, which must be a real boolean when present.
+ * @param {Record<string, any>} options
+ * @returns {boolean}
+ */
+export function bypassOf(options) {
+  const v = options.bypassPermissions;
+  if (v !== undefined && typeof v !== 'boolean') throw new ConfigError('options.bypassPermissions must be true or false', 'options.bypassPermissions');
+  return v === true;
+}
+
+/**
+ * `options.model` when it is a non-empty string, trimmed; otherwise null.
+ * @param {Record<string, any>} options
+ * @returns {string|null}
+ */
+export const modelOf = (options) => (typeof options.model === 'string' && options.model.trim() !== '' ? options.model.trim() : null);
+
+/**
+ * A `{"nyitlUsage": {...}}` line, parsed.
+ * @param {string} line
+ * @returns {Record<string, unknown>|null}
+ */
+function usageLine(line) {
+  const v = tryJson(line);
+  const u = v && typeof v === 'object' && !Array.isArray(v) ? v.nyitlUsage : null;
+  return u && typeof u === 'object' && !Array.isArray(u) ? u : null;
+}
 
 /**
  * The sum of the known token fields, or null when none is known.
@@ -51,9 +82,8 @@ const lastLine = (stdout) => stdout.split('\n').filter((l) => l.trim() !== '').p
  * @returns {Usage}
  */
 export function parseNyitlUsage(stdout) {
-  const v = tryJson(lastLine(stdout));
-  const u = v && typeof v === 'object' ? v.nyitlUsage : null;
-  if (!u || typeof u !== 'object') return emptyUsage();
+  const u = usageLine(lastLine(stdout));
+  if (!u) return emptyUsage();
   return { inputTokens: num(u.inputTokens), outputTokens: num(u.outputTokens), cacheTokens: num(u.cacheTokens), costUsd: num(u.costUsd) };
 }
 
@@ -65,7 +95,7 @@ export function stripNyitlUsage(stdout) {
   const lines = stdout.split('\n');
   let i = lines.length - 1;
   while (i >= 0 && lines[i].trim() === '') i--;
-  if (i >= 0 && tryJson(lines[i])?.nyitlUsage !== undefined) return lines.slice(0, i).join('\n') + (i > 0 ? '\n' : '');
+  if (i >= 0 && usageLine(lines[i])) return lines.slice(0, i).join('\n') + (i > 0 ? '\n' : '');
   return stdout;
 }
 

@@ -5,37 +5,42 @@
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { ConfigError } from '../config.mjs';
-import { emptyUsage, num, tryJson, runCaptured, tmpFile } from './usage.mjs';
+import { emptyUsage, num, tryJson, runCaptured, tmpFile, bypassOf, modelOf } from './usage.mjs';
 
 /** @typedef {import('../types.mjs').Adapter} Adapter */
 /** @typedef {import('../types.mjs').Usage} Usage */
 
 /**
- * @param {{options: Record<string, any>, settingsPath: string}} args
+ * @param {{options?: Record<string, any>, settingsPath?: string}} [args]
  * @returns {string[]}
  */
-export function agyArgv({ options, settingsPath }) {
-  if (typeof options.model !== 'string' || options.model.trim() === '') {
-    throw new ConfigError('the agy adapter needs a model: set auditor.model or builder.options.model', 'model');
-  }
+export function agyArgv({ options = {}, settingsPath = '' } = {}) {
+  const model = modelOf(options);
+  if (!model) throw new ConfigError('the agy adapter needs a model: set auditor.model or builder.options.model', 'model');
   return [
     'agy',
     '--input-format', 'stream-json',
     '--output-format', 'stream-json',
-    ...(options.bypassPermissions ? ['--dangerously-skip-permissions'] : ['--mode', 'accept-edits', '--settings', settingsPath]),
-    '--model', options.model,
+    ...(bypassOf(options) ? ['--dangerously-skip-permissions'] : ['--mode', 'accept-edits', '--settings', settingsPath]),
+    '--model', model,
     // -p always takes an argument; the prompt itself arrives on stdin.
     '-p', '',
   ];
 }
 
-/** @param {string} stdout */
+/**
+ * The last `result` event of the stream; a single JSON envelope with
+ * `response` or `usage` is accepted too.
+ * @param {string} stdout
+ */
 function resultEvent(stdout) {
   /** @type {Record<string, any>|null} */
   let found = null;
   for (const line of stdout.split('\n')) {
     const e = tryJson(line);
-    if (e && e.event === 'result' && e.result && typeof e.result === 'object') found = e.result;
+    if (!e || typeof e !== 'object') continue;
+    if (e.event === 'result' && e.result && typeof e.result === 'object') found = e.result;
+    else if (e.event === undefined && ('response' in e || 'usage' in e)) found = e;
   }
   return found;
 }
@@ -65,13 +70,15 @@ export function agyAdapter(options) {
   return {
     name: 'agy',
     async run(input) {
-      const settingsPath = `${tmpFile(input.cwd, 'agy-settings')}.json`;
+      const settingsPath = bypassOf(options) ? null : `${tmpFile(input.cwd, 'agy-settings')}.json`;
       try {
-        const allow = [...input.verifyCommands.map((c) => `command(${c})`), ...(Array.isArray(options.allow) ? options.allow : [])];
-        await mkdir(dirname(settingsPath), { recursive: true });
-        await writeFile(settingsPath, JSON.stringify({ permissions: { allow } }));
+        if (settingsPath) {
+          const allow = [...input.verifyCommands.map((c) => `command(${c})`), ...(Array.isArray(options.allow) ? options.allow : [])];
+          await mkdir(dirname(settingsPath), { recursive: true });
+          await writeFile(settingsPath, JSON.stringify({ permissions: { allow } }));
+        }
         const line = `${JSON.stringify({ event: 'user', message: { role: 'user', content: input.prompt } })}\n`;
-        const { proc, stdout } = await runCaptured(agyArgv({ options, settingsPath }), input, line);
+        const { proc, stdout } = await runCaptured(agyArgv({ options, settingsPath: settingsPath ?? '' }), input, line);
         return {
           exitCode: proc.exitCode,
           timedOut: proc.timedOut,
@@ -81,7 +88,7 @@ export function agyAdapter(options) {
           resultText: parseAgyResult(stdout),
         };
       } finally {
-        await rm(settingsPath, { force: true });
+        if (settingsPath) await rm(settingsPath, { force: true });
       }
     },
   };

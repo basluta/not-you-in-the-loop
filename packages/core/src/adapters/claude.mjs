@@ -1,5 +1,5 @@
 // The `claude` adapter: `claude -p --output-format json`, prompt on stdin (design §5.3).
-import { emptyUsage, num, tryJson, runCaptured } from './usage.mjs';
+import { emptyUsage, num, tryJson, runCaptured, bypassOf, modelOf } from './usage.mjs';
 
 /** @typedef {import('../types.mjs').Adapter} Adapter */
 /** @typedef {import('../types.mjs').Usage} Usage */
@@ -8,17 +8,19 @@ const FILE_TOOLS = ['Read', 'Edit', 'Write', 'Glob', 'Grep'];
 
 /**
  * Restricted permissions by default: file tools plus one Bash rule per verify
- * command. `options.bypassPermissions` opts into skipping permission checks.
- * @param {{verifyCommands: string[], options: Record<string, any>}} args
+ * command. `options.bypassPermissions: true` opts into skipping permission checks.
+ * @param {{verifyCommands?: string[], options?: Record<string, any>}} [args]
  * @returns {string[]}
  */
-export function claudeArgv({ verifyCommands, options }) {
+export function claudeArgv({ verifyCommands = [], options = {} } = {}) {
+  const bypass = bypassOf(options);
+  const model = modelOf(options);
   const argv = ['claude', '-p', '--output-format', 'json'];
-  if (options.bypassPermissions) argv.push('--dangerously-skip-permissions');
+  if (bypass) argv.push('--dangerously-skip-permissions');
   else argv.push('--permission-mode', 'acceptEdits');
-  if (options.model) argv.push('--model', String(options.model));
+  if (model) argv.push('--model', model);
   // --allowedTools is variadic, so it comes last; one argv element per rule.
-  if (!options.bypassPermissions) argv.push('--allowedTools', ...FILE_TOOLS, ...verifyCommands.map((c) => `Bash(${c})`));
+  if (!bypass) argv.push('--allowedTools', ...FILE_TOOLS, ...verifyCommands.map((c) => `Bash(${c})`));
   return argv;
 }
 
@@ -59,6 +61,7 @@ export function parseClaudeResult(stdout) {
  * @returns {Adapter}
  */
 export function claudeAdapter(options) {
+  claudeArgv({ options });
   return {
     name: 'claude',
     async run(input) {

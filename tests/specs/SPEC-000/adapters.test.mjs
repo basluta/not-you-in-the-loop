@@ -69,7 +69,9 @@ test('command adapter passes the prompt by stdin or by a temp file that is remov
 
 test('command adapter never uses a shell', async () => {
   await inTempDir(async (cwd) => {
-    await getAdapter('command', { argv: ['echo', '; touch pwned', '$(touch pwned2)'] }).run(input(cwd, ''));
+    const r = await getAdapter('command', { argv: ['echo', '; touch pwned', '$(touch pwned2)'] }).run(input(cwd, ''));
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.stdoutTail, '; touch pwned $(touch pwned2)\n');
     assert.equal(existsSync(join(cwd, 'pwned')), false);
     assert.equal(existsSync(join(cwd, 'pwned2')), false);
     assert.throws(() => getAdapter('command', {}), ConfigError);
@@ -184,4 +186,91 @@ test('model flags are forwarded only when set; agy without a model is a config e
 
 test('unknown adapter names the known ones', () => {
   assert.throws(() => getAdapter('gpt', {}), (/** @type {any} */ e) => e instanceof ConfigError && /claude, codex, agy, command/.test(e.message));
+});
+
+test('argv builders accept omitted options; bypassPermissions must be a real boolean', () => {
+  const argv = claudeArgv({ verifyCommands: ['pnpm test:address'] });
+  assert.ok(argv.includes('Bash(pnpm test:address)'));
+  assert.ok(!argv.includes('--dangerously-skip-permissions'));
+  assert.deepEqual(codexArgv(), ['codex', 'exec', '--json', '--sandbox', 'workspace-write', '-']);
+  assert.throws(() => agyArgv({ settingsPath: '/tmp/s.json' }), ConfigError);
+  for (const bad of ['false', '0', 1]) {
+    assert.throws(() => claudeArgv({ verifyCommands: [], options: { bypassPermissions: bad } }), ConfigError, String(bad));
+    assert.throws(() => getAdapter('agy', { model: 'm', bypassPermissions: bad }), ConfigError, String(bad));
+  }
+  const agyBypass = agyArgv({ options: { model: 'm', bypassPermissions: true }, settingsPath: '/tmp/s.json' });
+  assert.ok(agyBypass.includes('--dangerously-skip-permissions'));
+  assert.ok(!agyBypass.includes('--settings'));
+  assert.ok(!claudeArgv({ verifyCommands: [], options: { model: '   ' } }).includes('--model'));
+  assert.deepEqual(codexArgv({ model: true }), ['codex', 'exec', '--json', '--sandbox', 'workspace-write', '-']);
+  assert.throws(() => getAdapter('command', { argv: [''] }), ConfigError);
+});
+
+test('usage ignores negative numbers and odd usage lines are kept as output', () => {
+  assert.deepEqual(parseNyitlUsage('{"nyitlUsage":{"inputTokens":-5,"outputTokens":2,"costUsd":-1}}'), { inputTokens: null, outputTokens: 2, cacheTokens: null, costUsd: null });
+  assert.deepEqual(parseClaudeUsage('{"usage":{"input_tokens":-5},"total_cost_usd":-2}'), emptyUsage());
+});
+
+test('codex usage comes only from usage fields; the last completed message wins', async () => {
+  const lines = [
+    { type: 'turn.completed', usage: { input_tokens: 10, cached_input_tokens: 1, output_tokens: 2 } },
+    { type: 'item.completed', item: { type: 'command_execution', aggregated_output: JSON.stringify({ input_tokens: 999 }), extra: { input_tokens: 999, output_tokens: 999 } } },
+    { type: 'item.completed', item: { type: 'agent_message', text: 'done' } },
+    { type: 'item.started', item: { type: 'agent_message', text: '' } },
+    { msg: { type: 'token_count', info: { total_token_usage: { input_tokens: 20, output_tokens: 4, cached_input_tokens: 3 } } } },
+    { type: 'item.completed', item: { type: 'reasoning', list: Array.from({ length: 300 }, (_, i) => i) } },
+  ].map((l) => JSON.stringify(l)).join('\n');
+  assert.deepEqual(parseCodexUsage(lines), { inputTokens: 20, outputTokens: 4, cacheTokens: 3, costUsd: null });
+  const codexScript = `let s=''; process.stdin.on('data', d => s += d).on('end', () => {
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'got:' + s + ':' + process.argv.slice(2).join(' ') } }));
+    console.log(JSON.stringify({ type: 'item.started', item: { type: 'agent_message', text: '' } }));
+  });`;
+  await withFakeBinary('codex', codexScript, async (cwd) => {
+    const r = await getAdapter('codex', { model: 'gpt-x' }).run(input(cwd, 'the prompt'));
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.resultText, 'got:the prompt:exec --json --sandbox workspace-write -m gpt-x -');
+    assert.deepEqual(await readdir(join(cwd, '.nyitl', 'tmp')), []);
+  });
+});
+
+test('claude receives the prompt on stdin and the verify commands in argv', async () => {
+  const claudeScript = `let s=''; process.stdin.on('data', d => s += d).on('end', () => {
+    process.stdout.write(JSON.stringify({ type: 'result', result: s + '|' + process.argv.slice(2).join(' ') }));
+  });`;
+  await withFakeBinary('claude', claudeScript, async (cwd) => {
+    const r = await getAdapter('claude', {}).run({ ...input(cwd, 'build it'), verifyCommands: ['npm test'] });
+    assert.equal(r.resultText, 'build it|-p --output-format json --permission-mode acceptEdits --allowedTools Read Edit Write Glob Grep Bash(npm test)');
+  });
+});
+
+test('adapters forward cwd and timeouts and clean their temp files on failure', async () => {
+  await inTempDir(async (cwd) => {
+    const where = await getAdapter('command', { argv: [node, '-e', 'process.stdout.write(process.cwd())'] }).run(input(cwd, ''));
+    assert.equal(where.stdoutTail, cwd);
+    const slow = await getAdapter('command', { argv: [node, '-e', 'setTimeout(() => {}, 30000)', '{promptFile}'] }).run({ ...input(cwd, 'p'), timeoutMs: 300 });
+    assert.equal(slow.timedOut, true);
+    assert.deepEqual(await readdir(join(cwd, '.nyitl', 'tmp')), []);
+    const ac = new AbortController();
+    ac.abort();
+    const aborted = await getAdapter('command', { argv: [node, '-e', 'process.exit(0)'] }).run({ ...input(cwd, ''), signal: ac.signal });
+    assert.equal(aborted.exitCode, null);
+    const embedded = await getAdapter('command', { argv: [node, '-e', "process.stdout.write(require('fs').readFileSync(process.argv[1].slice(7), 'utf8'))", 'prompt={promptFile}'] }).run(input(cwd, 'embedded prompt'));
+    assert.equal(embedded.stdoutTail, 'embedded prompt');
+  });
+  await withFakeBinary('claude', 'process.exit(3)', async (cwd) => {
+    const r = await getAdapter('claude', {}).run(input(cwd, 'x'));
+    assert.equal(r.exitCode, 3);
+    assert.deepEqual(await readdir(join(cwd, '.nyitl', 'tmp')), []);
+  });
+  await withFakeBinary('agy', 'process.exit(4)', async (cwd) => {
+    const r = await getAdapter('agy', { model: 'm' }).run(input(cwd, 'x'));
+    assert.equal(r.exitCode, 4);
+    assert.deepEqual(await readdir(join(cwd, '.nyitl', 'tmp')), []);
+  });
+  await withFakeBinary('agy', "process.stdin.resume(); process.stdin.on('end', () => console.log(JSON.stringify({ response: 'plain', usage: { input_tokens: 1, output_tokens: 1 } })))", async (cwd) => {
+    const r = await getAdapter('agy', { model: 'm', bypassPermissions: true }).run(input(cwd, 'x'));
+    assert.equal(r.resultText, 'plain', 'a single JSON envelope is also understood');
+    assert.deepEqual(r.usage, { inputTokens: 1, outputTokens: 1, cacheTokens: null, costUsd: null });
+    assert.equal(existsSync(join(cwd, '.nyitl', 'tmp')) ? (await readdir(join(cwd, '.nyitl', 'tmp'))).length : 0, 0);
+  });
 });

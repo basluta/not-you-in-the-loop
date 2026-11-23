@@ -14,21 +14,22 @@ import { parseNyitlUsage, stripNyitlUsage, tmpFile } from './usage.mjs';
  * @returns {Adapter}
  */
 export function commandAdapter(options) {
-  const argv = options.argv;
-  if (!Array.isArray(argv) || argv.length === 0 || argv.some((a) => typeof a !== 'string')) {
-    throw new ConfigError('the command adapter needs options.argv, a non-empty array of strings', 'options.argv');
+  const raw = options.argv;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.some((a) => typeof a !== 'string') || raw[0].trim() === '') {
+    throw new ConfigError('the command adapter needs options.argv, a non-empty array of strings starting with a program', 'options.argv');
   }
+  const argv = [...raw];
   return {
     name: 'command',
     async run(input) {
-      const usesFile = argv.includes('{promptFile}');
+      const usesFile = argv.some((a) => a.includes('{promptFile}'));
       const promptFile = usesFile ? `${tmpFile(input.cwd, 'prompt')}.md` : null;
       try {
         if (promptFile) {
           await mkdir(dirname(promptFile), { recursive: true });
           await writeFile(promptFile, input.prompt);
         }
-        const finalArgv = promptFile ? argv.map((a) => (a === '{promptFile}' ? promptFile : a)) : argv;
+        const finalArgv = promptFile ? argv.map((a) => a.replaceAll('{promptFile}', () => promptFile)) : argv;
         const r = await runProcess(finalArgv, {
           cwd: input.cwd,
           input: promptFile ? '' : input.prompt,
