@@ -2,6 +2,7 @@
 // lock, runs the goal's specs in dependency order, closes each passing spec
 // and stops awaiting human verification.
 import { relative, resolve, sep } from 'node:path';
+import { realpath } from 'node:fs/promises';
 import { loadConfig, resolveSpecBudget, resolveGoalBudget, ConfigError } from './config.mjs';
 import { loadSpecIndex, loadGoal, validateGraph, topoOrder, nextRunnable, goalStatusFromSpecs, explainBlocked, GraphError } from './spec-index.mjs';
 import { SpecParseError } from './spec-parser.mjs';
@@ -39,10 +40,13 @@ const failure = (message) => ({ exitCode: 1, message });
  * @param {string} cwd
  * @param {string|undefined} goalPath
  * @param {ResolvedConfig} config
+ * @returns {Promise<string>}
  */
-function goalPathOf(repo, cwd, goalPath, config) {
+async function goalPathOf(repo, cwd, goalPath, config) {
   if (!goalPath) return `${config.paths.specs}/GOAL.json`;
-  return relative(repo, resolve(cwd, goalPath)).split(sep).join('/');
+  // git reports the repository with symlinks resolved; resolve cwd the same way.
+  const realCwd = await realpath(cwd).catch(() => cwd);
+  return relative(repo, resolve(realCwd, goalPath)).split(sep).join('/');
 }
 
 /**
@@ -54,7 +58,7 @@ function goalPathOf(repo, cwd, goalPath, config) {
  */
 export async function loadProject(repo, cwd, goalPathOpt) {
   const config = await loadConfig(repo);
-  const goalPath = goalPathOf(repo, cwd, goalPathOpt, config);
+  const goalPath = await goalPathOf(repo, cwd, goalPathOpt, config);
   const index = await loadSpecIndex(repo, config.paths.specs);
   const goal = await loadGoal(repo, goalPath);
   validateGraph(index, goal);
@@ -103,14 +107,23 @@ export async function reconcileStartup(repo, state, index, goal) {
     const status = index.get(id)?.parsed.frontmatter.status;
     if (status) specState.status = status;
   }
+  // A current spec that left the goal or is no longer ready is not resumed.
+  if (state.currentSpec && (!goal.specs.includes(state.currentSpec) || index.get(state.currentSpec)?.parsed.frontmatter.status !== 'ready')) {
+    state.currentSpec = null;
+  }
   const active = state.currentSpec ? state.specs[state.currentSpec] : null;
   if (active?.baseSha) {
     let newest = 0;
     for (const sha of await commitsBetween(repo, active.baseSha, 'HEAD')) {
-      const n = Number((await commitTrailers(repo, sha))['Nyitl-Iteration']?.[0]);
+      const trailers = await commitTrailers(repo, sha);
+      if (trailers['Nyitl-Spec']?.[0] !== state.currentSpec) continue;
+      const n = Number(trailers['Nyitl-Iteration']?.[0]);
       if (Number.isInteger(n) && n > newest) newest = n;
     }
-    active.iterations = Math.max(active.iterations, newest);
+    if (newest > active.iterations) {
+      state.totals.iterations += newest - active.iterations;
+      active.iterations = newest;
+    }
   }
 }
 
@@ -236,6 +249,7 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
       }
       const index = await loadSpecIndex(repo, config.paths.specs);
       const goal = await loadGoal(repo, goalPath);
+      validateGraph(index, goal);
       const specId = state.currentSpec ?? nextRunnable(index, goal, { targetSpec: opts.targetSpec });
       if (!specId) {
         const end = finalStatus(index, goal);
@@ -245,6 +259,22 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
       const spec = /** @type {IndexedSpec} */ (index.get(specId));
       const specState = (state.specs[specId] ??= newSpecState());
       const goalBudget = resolveGoalBudget({ cli: { maxUsd: opts.maxUsd }, goal, config });
+
+      // Preconditions of every iteration, before anything is recorded for it.
+      if ((await currentBranch(repo)) !== state.branch) {
+        await setStatus('failed');
+        return failure(`the current branch is not ${state.branch}; switch back to it and run nyitl resume`);
+      }
+      if (!(await isClean(repo))) {
+        await setStatus('failed');
+        return failure('the working tree changed outside the loop; commit or revert the changes and run nyitl resume');
+      }
+      const realigned = await git(repo, ['reset', '-q'], { allowFail: true });
+      if (realigned.code !== 0) {
+        await setStatus('failed');
+        return failure(`cannot realign the git index: ${realigned.stderr.trim()}`);
+      }
+
       if (state.currentSpec !== specId) {
         // Goal budgets are checked before a spec starts, so a sprint over budget spends nothing more.
         const over = checkGoalBudget(state, goalBudget);
@@ -257,17 +287,6 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
         await store.writeState(state);
         log(`${specId}: starting (round ${specState.round})`);
       }
-
-      // Preconditions of every iteration.
-      if ((await currentBranch(repo)) !== state.branch) {
-        await setStatus('failed');
-        return failure(`the current branch is not ${state.branch}; switch back to it and run nyitl resume`);
-      }
-      if (!(await isClean(repo))) {
-        await setStatus('failed');
-        return failure('the working tree changed outside the loop; commit or revert the changes and run nyitl resume');
-      }
-      await git(repo, ['reset', '-q']);
 
       const iteration = specState.iterations + 1;
       const budget = resolveSpecBudget({ cli: { maxIterations: opts.maxIterations }, spec, config });
@@ -322,6 +341,29 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
 }
 
 /**
+ * The ready goal specs this run can reach, in order: each one's dependencies
+ * are built, done, or earlier in the chain.
+ * @param {Map<string, IndexedSpec>} index
+ * @param {Goal} goal
+ * @param {string|null} targetSpec
+ * @returns {string[]}
+ */
+function runnableChain(index, goal, targetSpec) {
+  const satisfied = new Set([...index.values()].filter((sp) => ['built', 'done'].includes(sp.parsed.frontmatter.status ?? '')).map((sp) => sp.id));
+  /** @type {string[]} */
+  const chain = [];
+  for (const id of topoOrder(index, goal.specs)) {
+    const spec = index.get(id);
+    if (spec?.parsed.frontmatter.status !== 'ready' || (targetSpec && id !== targetSpec)) continue;
+    if (spec.parsed.frontmatter.depends_on.every((d) => satisfied.has(d))) {
+      chain.push(id);
+      satisfied.add(id);
+    }
+  }
+  return chain;
+}
+
+/**
  * `nyitl run` (design §5.8).
  * @param {{cwd: string, goalPath?: string, targetSpec?: string|null, adapter?: string|null, maxIterations?: number|null,
  *   maxUsd?: number|null, dryRun?: boolean, pause?: PauseController, log?: (line: string) => void, deps?: RunnerDeps}} opts
@@ -341,94 +383,123 @@ export async function runGoal(opts) {
   } catch (e) {
     return userError(e);
   }
-  const { config, goalPath, index, goal } = project;
-  const ignored = await git(repo, ['check-ignore', '-q', '.nyitl/state.json'], { allowFail: true });
+  const { config, goalPath } = project;
+  // An extensionless probe: a `*.json` rule must not pass for `.nyitl/`.
+  const ignored = await git(repo, ['check-ignore', '-q', '.nyitl/nyitl-ignore-probe'], { allowFail: true });
   if (ignored.code !== 0) return failure('add .nyitl/ to .gitignore (nyitl init does it)');
 
   const targetSpec = opts.targetSpec ?? null;
-  if (targetSpec) {
-    const problem = targetProblem(index, goal, targetSpec);
-    if (problem) return failure(problem);
-  }
   /** @type {RunOptions} */
   const runOptions = { goalPath, targetSpec, adapter: opts.adapter ?? null, maxIterations: opts.maxIterations ?? null, maxUsd: opts.maxUsd ?? null };
-  let goalBudget;
+
+  /**
+   * Every check that needs no write: target, budgets, adapter, preflight.
+   * @param {Map<string, IndexedSpec>} index
+   * @param {Goal} goal
+   * @returns {Promise<{error: string}|{toRun: string[], lines: string[], ok: boolean}>}
+   */
+  const check = async (index, goal) => {
+    if (targetSpec) {
+      const problem = targetProblem(index, goal, targetSpec);
+      if (problem) return { error: problem };
+    }
+    const goalBudget = resolveGoalBudget({ cli: { maxUsd: runOptions.maxUsd }, goal, config });
+    const adapterName = runOptions.adapter ?? config.builder.adapter;
+    getAdapter(adapterName, adapterName === config.builder.adapter ? config.builder.options : {});
+    const toRun = runnableChain(index, goal, targetSpec);
+    const lines = [`goal ${goal.id} (${goalPath})`, `order: ${topoOrder(index, goal.specs).map((id) => `${id} (${index.get(id)?.parsed.frontmatter.status})`).join(', ')}`];
+    for (const id of toRun) {
+      const b = resolveSpecBudget({ cli: { maxIterations: runOptions.maxIterations }, spec: /** @type {IndexedSpec} */ (index.get(id)), config });
+      lines.push(`${id} budget: ${Object.entries(b).map(([k, v]) => `${k}=${v}`).join(' ')}`);
+    }
+    lines.push(`goal budget: max_tokens=${goalBudget.max_tokens ?? 'unlimited'} max_usd=${goalBudget.max_usd ?? 'unlimited'}`);
+    let ok = true;
+    for (const id of toRun) {
+      const spec = /** @type {IndexedSpec} */ (index.get(id));
+      const r = await preflightCommitMsg({ repo, message: closureMessageFor({ config, spec, specState: newSpecState() }) });
+      lines.push(`preflight ${id}: ${r.ok ? 'ok' : `commit-msg rejects the closure message\n${r.output.trim()}`}`);
+      ok = ok && r.ok;
+    }
+    return { toRun, lines, ok };
+  };
+
+  /** @type {Awaited<ReturnType<typeof check>>} */
+  let checked;
   try {
-    goalBudget = resolveGoalBudget({ cli: { maxUsd: runOptions.maxUsd }, goal, config });
+    checked = await check(project.index, project.goal);
   } catch (e) {
     return userError(e);
   }
-
-  // Everything below is checked before any write: no branch, no lock, no state.
-  const toRun = topoOrder(index, goal.specs).filter((id) => index.get(id)?.parsed.frontmatter.status === 'ready' && (!targetSpec || id === targetSpec));
-  /** @type {string[]} */
-  const preflight = [];
-  let preflightOk = true;
-  for (const id of toRun) {
-    const spec = /** @type {IndexedSpec} */ (index.get(id));
-    const r = await preflightCommitMsg({ repo, message: closureMessageFor({ config, spec, specState: newSpecState() }) });
-    preflight.push(`preflight ${id}: ${r.ok ? 'ok' : `commit-msg rejects the closure message\n${r.output.trim()}`}`);
-    preflightOk = preflightOk && r.ok;
-  }
-
-  if (opts.dryRun) {
-    const lines = [`goal ${goal.id} (${goalPath})`, `order: ${topoOrder(index, goal.specs).map((id) => `${id} (${index.get(id)?.parsed.frontmatter.status})`).join(', ')}`];
-    for (const id of toRun) {
-      try {
-        const b = resolveSpecBudget({ cli: { maxIterations: runOptions.maxIterations }, spec: /** @type {IndexedSpec} */ (index.get(id)), config });
-        lines.push(`${id} budget: ${Object.entries(b).map(([k, v]) => `${k}=${v}`).join(' ')}`);
-      } catch (e) {
-        return userError(e);
-      }
-    }
-    lines.push(`goal budget: max_tokens=${goalBudget.max_tokens ?? 'unlimited'} max_usd=${goalBudget.max_usd ?? 'unlimited'}`);
-    lines.push(...preflight);
-    return { exitCode: preflightOk ? 0 : 1, message: lines.join('\n') };
-  }
-  if (!preflightOk) return failure(preflight.filter((l) => !l.endsWith(': ok')).join('\n'));
+  if ('error' in checked) return failure(checked.error);
+  if (opts.dryRun) return { exitCode: 0, message: checked.lines.join('\n') };
+  if (!checked.ok) return failure(checked.lines.filter((l) => l.startsWith('preflight ') && !l.endsWith(': ok')).join('\n'));
 
   const store = createStore(repo);
+  // A live runner is reported as such, whatever its state says.
+  const live = await store.readLock();
+  if (live && isPidAlive(live.pid)) return userError(new LockHeldError(live.pid));
   const existing = await store.readState();
-  /** @param {State|null} s */
-  const refusal = async (s) => {
-    if (s && INTERRUPTED.includes(s.status)) return `the goal ${s.goalId} is ${s.status}: continue it with nyitl resume`;
-    if (s && s.goalId !== goal.id && s.status !== 'done') return `.nyitl/state.json belongs to the unfinished goal ${s.goalId}; finish it first`;
-    const continuing = s && s.goalId === goal.id;
-    if (continuing && (await currentBranch(repo)) !== s.branch) return `the goal ${goal.id} runs on ${s.branch}: switch to it first`;
+  /** @param {State|null} st */
+  const refusal = async (st) => {
+    if (st && INTERRUPTED.includes(st.status)) return `the goal ${st.goalId} is ${st.status}: continue it with nyitl resume`;
+    if (st && st.goalId !== project.goal.id && st.status !== 'done') return `.nyitl/state.json belongs to the unfinished goal ${st.goalId}; finish it first`;
+    const continuing = st && st.goalId === project.goal.id;
+    if (continuing && (await currentBranch(repo)) !== st.branch) return `the goal ${project.goal.id} runs on ${st.branch}: switch to it first`;
     if (!continuing) {
-      const branchExists = await git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/nyitl/${goal.id}`], { allowFail: true });
-      if (branchExists.code === 0) return `the branch nyitl/${goal.id} exists without matching state: rename or delete it first`;
+      const branchExists = await git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/nyitl/${project.goal.id}`], { allowFail: true });
+      if (branchExists.code === 0) return `the branch nyitl/${project.goal.id} exists without matching state: rename or delete it first`;
     }
     return null;
   };
   const refused = await refusal(existing);
   if (refused) return failure(refused);
-  if (!(await isClean(repo))) return failure('the working tree must be clean before nyitl run: commit or stash your changes');
+  const cleanMessage = 'the working tree must be clean before nyitl run: commit or stash your changes';
+  // An interrupted verdict may leave a spec edit behind: the shared startup reconciles it first.
+  if (!existing?.verifying && !(await isClean(repo))) return failure(cleanMessage);
 
   /** @type {Awaited<ReturnType<typeof sharedStartup>>} */
   let startup;
   try {
-    startup = await sharedStartup({ repo, store, config, reconcileVerifying: deps.reconcileVerifying, log });
+    startup = await sharedStartup({ repo, store, config, deps, log });
   } catch (e) {
     return userError(e);
   }
   try {
+    let { index, goal } = project;
+    if (existing?.verifying) {
+      // The reconciliation may have changed spec statuses: check again.
+      try {
+        index = await loadSpecIndex(repo, config.paths.specs);
+        goal = await loadGoal(repo, goalPath);
+        validateGraph(index, goal);
+        const again = await check(index, goal);
+        if ('error' in again) return failure(again.error);
+        if (!again.ok) return failure(again.lines.filter((l) => l.startsWith('preflight ') && !l.endsWith(': ok')).join('\n'));
+      } catch (e) {
+        return userError(e);
+      }
+    }
     const again = await refusal(startup.state);
     if (again) return failure(again);
+    if (!(await isClean(repo))) return failure(cleanMessage);
     await store.deleteControl();
     /** @type {State} */
     let state;
     if (startup.state && startup.state.goalId === goal.id) {
       state = startup.state;
+      await reconcileStartup(repo, state, index, goal);
+      if (targetSpec && state.currentSpec && state.currentSpec !== targetSpec) {
+        return failure(`${state.currentSpec} is in progress in this goal: finish it (nyitl run without --spec) before targeting ${targetSpec}`);
+      }
       state.runOptions = runOptions;
       state.breakerReason = null;
     } else {
       const branch = `nyitl/${goal.id}`;
       await git(repo, ['switch', '-q', '-c', branch]);
       state = newState({ goalId: goal.id, branch, runOptions });
+      await reconcileStartup(repo, state, index, goal);
     }
     state.status = 'running';
-    await reconcileStartup(repo, state, index, goal);
     await store.writeState(state);
     return await runSpecs({ repo, store, config, goalPath, state, pause: opts.pause ?? createPauseController(), log, deps });
   } finally {
@@ -601,7 +672,7 @@ export async function resumeGoal(opts) {
   /** @type {Awaited<ReturnType<typeof sharedStartup>>} */
   let startup;
   try {
-    startup = await sharedStartup({ repo, store, config, reconcileVerifying: deps.reconcileVerifying, log });
+    startup = await sharedStartup({ repo, store, config, deps, log });
   } catch (e) {
     return userError(e);
   }

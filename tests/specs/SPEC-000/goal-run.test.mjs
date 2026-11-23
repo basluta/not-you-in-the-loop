@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFile, chmod, mkdir, readFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeProject, makeRepo } from '../../helpers/repo.mjs';
 import { specText } from '../../helpers/spec-text.mjs';
-import { runGoal, goalStatus } from '../../../packages/core/src/goal-runner.mjs';
+import { runGoal, goalStatus, applyUsage } from '../../../packages/core/src/goal-runner.mjs';
+import { sharedStartup } from '../../../packages/core/src/startup.mjs';
+import { resolveConfig } from '../../../packages/core/src/config.mjs';
 import { createStore, newState, newSpecState } from '../../../packages/core/src/state-store.mjs';
 import { headSha, checkpointCommit, commitTrailers } from '../../../packages/core/src/git.mjs';
 
@@ -277,7 +280,8 @@ test('closure fatal sets failed and exits 1; retry writes a fail [commit] receip
     await hook(fatal, 'pre-commit', 'if git diff --cached --name-only | grep -q specs/; then echo "specs are frozen"; exit 1; fi');
     const r = await run(fatal);
     assert.equal(r.exitCode, 1);
-    assert.match(r.message, /specs are frozen|SPEC-001/);
+    assert.match(r.message, /SPEC-001/);
+    assert.match(r.message, /specs are frozen/);
     assert.equal((await createStore(fatal.dir).readState())?.status, 'failed');
   } finally {
     await fatal.cleanup();
@@ -339,6 +343,221 @@ test('startup reconciles spec status from frontmatter and iteration counters fro
     assert.ok(existsSync(join(createStore(p.dir).paths.receipts('SPEC-001'), '0006.json')), 'the next iteration is 6');
     const state = await createStore(p.dir).readState();
     assert.equal(state?.specs['SPEC-001'].iterations, 6);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('startup never moves counters backwards and reconciles non-active specs from frontmatter', async () => {
+  const p = await project({
+    specs: [
+      specText({ id: 'SPEC-001', allow: ['src/**'], verifyTest: OK }),
+      specText({ id: 'SPEC-002', status: 'draft', allow: ['src/**'], verifyTest: OK }),
+    ],
+  });
+  try {
+    const base = /** @type {string} */ (await headSha(p.dir));
+    await p.write('src/partial.txt', 'x\n');
+    await checkpointCommit(p.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [test]', trailers: { 'Nyitl-Spec': 'SPEC-001', 'Nyitl-Iteration': '1', 'Nyitl-Checkpoint': 'agent' } });
+    await writeState(p, {
+      status: 'idle',
+      currentSpec: 'SPEC-001',
+      specs: { 'SPEC-001': { ...newSpecState(), baseSha: base, iterations: 3 }, 'SPEC-002': { ...newSpecState(), status: 'ready' } },
+    });
+    const r = await run(p);
+    assert.equal(r.exitCode, 4, r.message);
+    assert.ok(existsSync(join(createStore(p.dir).paths.receipts('SPEC-001'), '0004.json')));
+    const state = await createStore(p.dir).readState();
+    assert.equal(state?.specs['SPEC-001'].iterations, 4);
+    assert.equal(state?.specs['SPEC-002'].status, 'draft');
+    assert.equal(state?.specs['SPEC-002'].iterations, 0);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a stale currentSpec is not run, and --spec cannot jump over an in-progress spec', async () => {
+  const p = await project({
+    specs: [
+      specText({ id: 'SPEC-001', status: 'built', allow: ['src/**'], verifyTest: OK }),
+      specText({ id: 'SPEC-002', allow: ['src/**'], verifyTest: OK }),
+      specText({ id: 'SPEC-003', allow: ['src/**'], verifyTest: OK }),
+    ],
+  });
+  try {
+    await writeState(p, { status: 'idle', currentSpec: 'SPEC-002', specs: { 'SPEC-002': { ...newSpecState(), baseSha: await headSha(p.dir) } } });
+    const jump = await run(p, { targetSpec: 'SPEC-003' });
+    assert.equal(jump.exitCode, 1);
+    assert.match(jump.message, /SPEC-002 is in progress/);
+    await writeState(p, { status: 'idle', currentSpec: 'SPEC-001' });
+    const r = await run(p, { targetSpec: 'SPEC-002' });
+    assert.equal(r.exitCode, 4, r.message);
+    assert.match(await p.read('specs/SPEC-002.md'), /^status: built$/m);
+    assert.match(await p.read('specs/SPEC-003.md'), /^status: ready$/m);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a live lock wins over the state it guards', async () => {
+  const p = await project();
+  try {
+    await writeState(p, { status: 'running' });
+    const lock = await createStore(p.dir).acquireLock();
+    const r = await run(p);
+    assert.equal(r.exitCode, 1);
+    assert.match(r.message, /another nyitl process/);
+    await lock.release();
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('run continues on state.branch from idle and from done', async () => {
+  for (const status of /** @type {const} */ (['idle', 'done', 'awaiting-verification'])) {
+    const p = await project();
+    try {
+      await writeState(p, { status });
+      const r = await run(p);
+      assert.equal(r.exitCode, 4, `${status}: ${r.message}`);
+      assert.equal(await p.git('branch', '--show-current'), 'main', status);
+      assert.equal(await p.git('branch', '--list', 'nyitl/*'), '', status);
+    } finally {
+      await p.cleanup();
+    }
+  }
+});
+
+test('applyUsage adds known figures and counts unknown ones', () => {
+  const s = newState({ goalId: 'G', branch: 'b', runOptions: RUN_OPTIONS });
+  s.specs['SPEC-001'] = newSpecState();
+  applyUsage(s, 'SPEC-001', { tokens: 100, costUsd: 0.5 });
+  applyUsage(s, 'SPEC-001', { tokens: null, costUsd: 0.25 });
+  applyUsage(s, 'SPEC-001', { tokens: 50, costUsd: null });
+  assert.deepEqual(
+    { iterations: s.specs['SPEC-001'].iterations, tokens: s.specs['SPEC-001'].tokens, costUsd: s.specs['SPEC-001'].costUsd, nulls: s.specs['SPEC-001'].roundNullUsage },
+    { iterations: 3, tokens: 150, costUsd: 0.75, nulls: { tokens: 1, costUsd: 1 } },
+  );
+  assert.deepEqual(s.totals, { iterations: 3, tokens: 150, costUsd: 0.75 });
+});
+
+test('sharedStartup reconciles a pending verdict, re-reads state and releases the lock on error', async () => {
+  const p = await project();
+  try {
+    const store = createStore(p.dir);
+    const config = resolveConfig({});
+    await writeState(p, { status: 'awaiting-verification', verifying: { spec: 'SPEC-001', round: 1, verdict: 'pass', note: '', by: 'A <a@x>', reopened: [], preVerifyHead: 'x' } });
+    /** @type {string[]} */
+    const lines = [];
+    const ok = await sharedStartup({
+      repo: p.dir, store, config, log: (l) => lines.push(l),
+      deps: { reconcileVerifying: async ({ state }) => { state.verifying = null; await store.writeState(state); return 'rolledBack'; } },
+    });
+    assert.equal(ok.state?.verifying, null);
+    assert.ok(lines.some((l) => /SPEC-001/.test(l) && /rolledBack/.test(l)));
+    await ok.release();
+    await writeState(p, { status: 'idle', verifying: { spec: 'SPEC-001', round: 1, verdict: 'pass', note: '', by: 'A <a@x>', reopened: [], preVerifyHead: 'x' } });
+    await assert.rejects(sharedStartup({ repo: p.dir, store, config, deps: { reconcileVerifying: async () => { throw new Error('boom'); } } }), /boom/);
+    assert.equal(existsSync(store.paths.lock), false, 'the lock is released');
+    await writeFile(store.paths.lock, JSON.stringify({ pid: 2147483646, startedAt: 'old' }));
+    const stale = /** @type {string[]} */ ([]);
+    const taken = await sharedStartup({ repo: p.dir, store, config, log: (l) => stale.push(l), deps: { reconcileVerifying: async () => 'none' } });
+    assert.equal(taken.staleTakeover, true);
+    assert.ok(stale.some((l) => /stale/.test(l)));
+    await taken.release();
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a tree dirtied between iterations fails the run', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'no' }], [{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    const r = await runGoal({
+      cwd: p.dir,
+      log: (l) => {
+        if (/iteration 1: fail/.test(l)) writeFileSync(join(p.dir, 'intruder.txt'), 'x');
+      },
+    });
+    assert.equal(r.exitCode, 1);
+    assert.match(r.message, /changed outside the loop/);
+    assert.equal((await createStore(p.dir).readState())?.status, 'failed');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('goalStatus reports blocked specs, works without state and outside a repository', async () => {
+  const p = await project({ specs: [specText({ id: 'SPEC-001', status: 'draft', allow: ['src/**'] })] });
+  try {
+    const st = await goalStatus({ cwd: p.dir });
+    assert.equal(st.state, null);
+    assert.deepEqual(st.blocked, ['SPEC-001 is draft']);
+    const outside = await goalStatus({ cwd: tmpdir() });
+    assert.deepEqual(outside, { state: null, awaiting: [], blocked: [] });
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('an explicit goal path works from a subdirectory; unknown adapters and *.json ignores are refused early', async () => {
+  const p = await project();
+  try {
+    await mkdir(join(p.dir, 'src', 'deep'), { recursive: true });
+    const unknown = await runGoal({ cwd: join(p.dir, 'src', 'deep'), goalPath: '../../specs/GOAL.json', adapter: 'gpt', log: () => {} });
+    assert.equal(unknown.exitCode, 1);
+    assert.match(unknown.message, /unknown adapter/);
+    assert.equal(existsSync(join(p.dir, '.nyitl')), false);
+    assert.equal(await p.git('branch', '--list', 'nyitl/*'), '');
+    const r = await runGoal({ cwd: join(p.dir, 'src', 'deep'), goalPath: '../../specs/GOAL.json', log: () => {} });
+    assert.equal(r.exitCode, 4, r.message);
+    assert.equal((await createStore(p.dir).readState())?.runOptions.goalPath, 'specs/GOAL.json');
+  } finally {
+    await p.cleanup();
+  }
+  const q = await project();
+  try {
+    await q.write('.gitignore', '*.json\n');
+    await q.git('commit', '-qam', 'chore: ignore json only');
+    const r = await run(q);
+    assert.equal(r.exitCode, 1);
+    assert.match(r.message, /add \.nyitl\/ to \.gitignore/);
+  } finally {
+    await q.cleanup();
+  }
+});
+
+test('dry-run reports a failing preflight and still exits 0', async () => {
+  const p = await project();
+  try {
+    await hook(p, 'commit-msg', 'echo "rejected"; exit 1');
+    const r = await run(p, { dryRun: true });
+    assert.equal(r.exitCode, 0);
+    assert.match(r.message, /preflight SPEC-001: commit-msg rejects/);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a branch switch before the next spec starts never records its baseSha', async () => {
+  const p = await project({
+    specs: [
+      specText({ id: 'SPEC-001', allow: ['src/one/**'], verifyTest: 'test -f src/one/done' }),
+      specText({ id: 'SPEC-002', allow: ['src/two/**'], verifyTest: 'test -f src/two/done' }),
+    ],
+    scenario: { iterations: [[{ write: 'src/one/done', content: '1' }], [{ write: 'src/two/done', content: '2' }]] },
+  });
+  try {
+    const { execFileSync } = await import('node:child_process');
+    const r = await runGoal({
+      cwd: p.dir,
+      log: (l) => {
+        if (/SPEC-001: built/.test(l)) execFileSync('git', ['switch', '-q', '-c', 'elsewhere'], { cwd: p.dir });
+      },
+    });
+    assert.equal(r.exitCode, 1);
+    const state = await createStore(p.dir).readState();
+    assert.equal(state?.specs['SPEC-002']?.baseSha ?? null, null);
   } finally {
     await p.cleanup();
   }
