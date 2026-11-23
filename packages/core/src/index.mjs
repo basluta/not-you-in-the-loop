@@ -14,3 +14,9 @@ export {
 } from './spec-index.mjs';
 export { writeFileAtomic, writeJsonAtomic, readJsonOrNull } from './fs-atomic.mjs';
 export { LockHeldError, isPidAlive, newSpecState, newState, createStore } from './state-store.mjs';
+export { runProcess, shellArgv } from './process.mjs';
+export {
+  GitError, git, repoRootOf, headSha, currentBranch, isClean, gitPath, inProgressOps, isAncestor, treeOf,
+  tempIndexDiff, worktreeTree, treeDiff, fullDiff, checkpointCommit, updateRef, commitTrailers, commitsBetween,
+  hookRun, authorIdent,
+} from './git.mjs';

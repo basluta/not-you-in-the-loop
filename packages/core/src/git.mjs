@@ -1,0 +1,336 @@
+// Git wrapper and repository helpers. Every call adds `-c core.quotepath=false`
+// and GIT_TERMINAL_PROMPT=0; path lists are read with `-z`.
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+
+/** @typedef {import('./types.mjs').ChangedFile} ChangedFile */
+
+export class GitError extends Error {
+  /**
+   * @param {string} message
+   * @param {number|null} code
+   * @param {string} stderr
+   */
+  constructor(message, code, stderr) {
+    super(message);
+    this.name = 'GitError';
+    /** @type {number|null} */
+    this.code = code;
+    /** @type {string} */
+    this.stderr = stderr;
+  }
+}
+
+/**
+ * @param {string} repoRoot
+ * @param {string[]} args
+ * @param {{env?: Record<string, string|undefined>, input?: string, allowFail?: boolean}} [opts]
+ * @returns {Promise<{code: number, stdout: string, stderr: string}>}
+ */
+export function git(repoRoot, args, opts = {}) {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn('git', ['-c', 'core.quotepath=false', ...args], {
+      cwd: repoRoot,
+      env: { ...process.env, ...opts.env, GIT_TERMINAL_PROMPT: '0' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    /** @type {Buffer[]} */
+    const out = [];
+    /** @type {Buffer[]} */
+    const err = [];
+    child.stdout.on('data', (c) => out.push(c));
+    child.stderr.on('data', (c) => err.push(c));
+    child.stdin.on('error', () => {});
+    child.stdin.end(opts.input ?? '');
+    child.once('error', (e) => reject(new GitError(`cannot run git: ${e.message}`, null, '')));
+    child.once('close', (code) => {
+      const stdout = Buffer.concat(out).toString('utf8');
+      const stderr = Buffer.concat(err).toString('utf8');
+      const exit = code ?? 1;
+      if (exit !== 0 && !opts.allowFail) {
+        reject(new GitError(`git ${args.join(' ')} failed (exit ${exit}): ${stderr.trim()}`, exit, stderr));
+      } else resolvePromise({ code: exit, stdout, stderr });
+    });
+  });
+}
+
+/** @param {string} s */
+const firstLine = (s) => s.replace(/\r?\n[\s\S]*$/, '');
+
+/**
+ * The repository root containing `cwd`, or null outside a repository.
+ * @param {string} cwd
+ * @returns {Promise<string|null>}
+ */
+export async function repoRootOf(cwd) {
+  try {
+    const r = await git(cwd, ['rev-parse', '--show-toplevel'], { allowFail: true });
+    return r.code === 0 ? firstLine(r.stdout) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * @param {string} repo
+ * @returns {Promise<string|null>} null when the repository has no commits
+ */
+export async function headSha(repo) {
+  const r = await git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], { allowFail: true });
+  return r.code === 0 ? firstLine(r.stdout) : null;
+}
+
+/**
+ * @param {string} repo
+ * @returns {Promise<string|null>} null when HEAD is detached
+ */
+export async function currentBranch(repo) {
+  const r = await git(repo, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { allowFail: true });
+  return r.code === 0 ? firstLine(r.stdout) : null;
+}
+
+/**
+ * No tracked changes and no untracked, non-ignored files.
+ * @param {string} repo
+ */
+export async function isClean(repo) {
+  const r = await git(repo, ['status', '--porcelain', '-z', '--untracked-files=all']);
+  return r.stdout === '';
+}
+
+/**
+ * An absolute path inside the git dir, as `git rev-parse --git-path` resolves
+ * it (honouring core.hooksPath for `hooks`).
+ * @param {string} repo
+ * @param {string} name
+ */
+export async function gitPath(repo, name) {
+  const r = await git(repo, ['rev-parse', '--git-path', name]);
+  return resolve(repo, firstLine(r.stdout));
+}
+
+const IN_PROGRESS = ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'];
+
+/**
+ * The merge, rebase, cherry-pick or revert markers present in the git dir.
+ * @param {string} repo
+ * @returns {Promise<string[]>}
+ */
+export async function inProgressOps(repo) {
+  /** @type {string[]} */
+  const found = [];
+  for (const name of IN_PROGRESS) if (existsSync(await gitPath(repo, name))) found.push(name);
+  return found;
+}
+
+/**
+ * @param {string} repo
+ * @param {string} a
+ * @param {string} b
+ */
+export async function isAncestor(repo, a, b) {
+  const r = await git(repo, ['merge-base', '--is-ancestor', a, b], { allowFail: true });
+  if (r.code === 0) return true;
+  if (r.code === 1) return false;
+  throw new GitError(`git merge-base --is-ancestor ${a} ${b} failed: ${r.stderr.trim()}`, r.code, r.stderr);
+}
+
+/**
+ * @param {string} repo
+ * @param {string} rev
+ */
+export async function treeOf(repo, rev) {
+  return firstLine((await git(repo, ['rev-parse', '--verify', `${rev}^{tree}`])).stdout);
+}
+
+/**
+ * Parses `--name-status -z` output.
+ * @param {string} out
+ * @returns {ChangedFile[]}
+ */
+function parseNameStatus(out) {
+  const t = out.split('\0');
+  /** @type {ChangedFile[]} */
+  const files = [];
+  for (let i = 0; i < t.length && t[i] !== ''; ) {
+    const code = t[i][0];
+    if (code === 'R' || code === 'C') {
+      files.push({ status: 'R', path: t[i + 2], oldPath: t[i + 1] });
+      i += 3;
+    } else {
+      files.push({ status: /** @type {ChangedFile['status']} */ (code === 'U' ? 'M' : code), path: t[i + 1] });
+      i += 2;
+    }
+  }
+  return files;
+}
+
+/**
+ * Sums `--numstat -z` output; binary files (`-`) count as 0.
+ * @param {string} out
+ */
+function parseNumstat(out) {
+  const t = out.split('\0');
+  let insertions = 0;
+  let deletions = 0;
+  for (let i = 0; i < t.length && t[i] !== ''; ) {
+    const [ins, del, path] = t[i].split('\t');
+    insertions += ins === '-' ? 0 : Number(ins);
+    deletions += del === '-' ? 0 : Number(del);
+    // A rename record is `ins\tdel\t\0old\0new\0`: the path field is empty.
+    i += path === '' ? 3 : 1;
+  }
+  return { insertions, deletions };
+}
+
+/**
+ * Runs `fn` with a fresh temporary index holding HEAD plus every working-tree
+ * change (`add -A`), so the real index is never touched.
+ * @template T
+ * @param {string} repo
+ * @param {string} tmpDir
+ * @param {(env: Record<string, string>) => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+async function withWorktreeIndex(repo, tmpDir, fn) {
+  await mkdir(tmpDir, { recursive: true });
+  const index = join(tmpDir, `index-${randomBytes(6).toString('hex')}`);
+  const env = { GIT_INDEX_FILE: index };
+  try {
+    await git(repo, ['read-tree', 'HEAD'], { env });
+    // Case-only renames stay visible on case-insensitive filesystems.
+    await git(repo, ['-c', 'core.ignorecase=false', 'add', '-A'], { env });
+    return await fn(env);
+  } finally {
+    await rm(index, { force: true });
+    await rm(`${index}.lock`, { force: true });
+  }
+}
+
+/**
+ * The working tree's changes against HEAD, computed with a temporary index.
+ * @param {string} repo
+ * @param {string} tmpDir
+ * @returns {Promise<{files: ChangedFile[], insertions: number, deletions: number, treeHash: string}>}
+ */
+export function tempIndexDiff(repo, tmpDir) {
+  return withWorktreeIndex(repo, tmpDir, async (env) => {
+    const names = await git(repo, ['diff', '--cached', '-z', '--name-status', '-M', 'HEAD'], { env });
+    const stats = await git(repo, ['diff', '--cached', '-z', '--numstat', '-M', 'HEAD'], { env });
+    const tree = await git(repo, ['write-tree'], { env });
+    return { files: parseNameStatus(names.stdout), ...parseNumstat(stats.stdout), treeHash: firstLine(tree.stdout) };
+  });
+}
+
+/**
+ * The tree object of the working tree as it is now (tracked and untracked, non-ignored files).
+ * @param {string} repo
+ * @param {string} tmpDir
+ */
+export function worktreeTree(repo, tmpDir) {
+  return withWorktreeIndex(repo, tmpDir, async (env) => firstLine((await git(repo, ['write-tree'], { env })).stdout));
+}
+
+/**
+ * @param {string} repo
+ * @param {string} treeA
+ * @param {string} treeB
+ * @returns {Promise<ChangedFile[]>}
+ */
+export async function treeDiff(repo, treeA, treeB) {
+  const r = await git(repo, ['diff-tree', '-r', '-z', '--name-status', '-M', treeA, treeB]);
+  return parseNameStatus(r.stdout);
+}
+
+/**
+ * The patch from `baseSha` to the working tree, untracked files and earlier
+ * commits since `baseSha` included.
+ * @param {string} repo
+ * @param {string} baseSha
+ * @param {string} tmpDir
+ */
+export function fullDiff(repo, baseSha, tmpDir) {
+  return withWorktreeIndex(repo, tmpDir, async (env) => (await git(repo, ['diff', '--cached', baseSha], { env })).stdout);
+}
+
+/**
+ * Stages everything and commits it unsigned and without hooks. Returns the new
+ * commit, or null when nothing changed.
+ * @param {string} repo
+ * @param {{message: string, trailers: Record<string, string>}} args
+ * @returns {Promise<string|null>}
+ */
+export async function checkpointCommit(repo, { message, trailers }) {
+  await git(repo, ['add', '-A']);
+  const staged = await git(repo, ['diff', '--cached', '--quiet'], { allowFail: true });
+  if (staged.code === 0) return null;
+  const lines = Object.entries(trailers).map(([k, v]) => `${k}: ${v}`);
+  const text = lines.length ? `${message}\n\n${lines.join('\n')}\n` : `${message}\n`;
+  await git(repo, ['-c', 'commit.gpgsign=false', 'commit', '--no-verify', '-q', '--cleanup=verbatim', '-F', '-'], { input: text });
+  return /** @type {string} */ (await headSha(repo));
+}
+
+/**
+ * @param {string} repo
+ * @param {string} ref
+ * @param {string} sha
+ */
+export async function updateRef(repo, ref, sha) {
+  await git(repo, ['update-ref', ref, sha]);
+}
+
+/**
+ * The trailers of a commit, by key.
+ * @param {string} repo
+ * @param {string} sha
+ * @returns {Promise<Record<string, string[]>>}
+ */
+export async function commitTrailers(repo, sha) {
+  const r = await git(repo, ['log', '-1', '--format=%(trailers:only,unfold)', sha]);
+  /** @type {Record<string, string[]>} */
+  const out = {};
+  for (const line of r.stdout.split('\n')) {
+    const m = /^([^:\s]+):\s?(.*)$/.exec(line);
+    if (m) (out[m[1]] ??= []).push(m[2]);
+  }
+  return out;
+}
+
+/**
+ * Commits in `base..head`, newest first.
+ * @param {string} repo
+ * @param {string} base
+ * @param {string} head
+ * @returns {Promise<string[]>}
+ */
+export async function commitsBetween(repo, base, head) {
+  const r = await git(repo, ['rev-list', `${base}..${head}`]);
+  return r.stdout.split('\n').filter(Boolean);
+}
+
+/**
+ * Runs a project hook explicitly; a missing hook is a success.
+ * @param {string} repo
+ * @param {string} hook
+ * @param {string[]} [args]
+ * @returns {Promise<{code: number, output: string}>}
+ */
+export async function hookRun(repo, hook, args = []) {
+  const r = await git(repo, ['hook', 'run', '--ignore-missing', hook, ...(args.length ? ['--', ...args] : [])], { allowFail: true });
+  return { code: r.code, output: `${r.stdout}${r.stderr}` };
+}
+
+/**
+ * `Name <email>` from git config, or null when no identity is configured.
+ * `user.useConfigOnly` rejects an identity guessed from the account name and hostname.
+ * @param {string} repo
+ * @returns {Promise<string|null>}
+ */
+export async function authorIdent(repo) {
+  const r = await git(repo, ['-c', 'user.useConfigOnly=true', 'var', 'GIT_AUTHOR_IDENT'], { allowFail: true });
+  if (r.code !== 0) return null;
+  return firstLine(r.stdout).replace(/\s+\d+\s+[+-]\d{4}$/, '');
+}
