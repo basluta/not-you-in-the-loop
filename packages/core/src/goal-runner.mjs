@@ -5,12 +5,14 @@ import { relative, resolve, sep } from 'node:path';
 import { loadConfig, resolveSpecBudget, resolveGoalBudget, ConfigError } from './config.mjs';
 import { loadSpecIndex, loadGoal, validateGraph, topoOrder, nextRunnable, goalStatusFromSpecs, explainBlocked, GraphError } from './spec-index.mjs';
 import { SpecParseError } from './spec-parser.mjs';
-import { createStore, newState, newSpecState, LockHeldError } from './state-store.mjs';
-import { git, repoRootOf, headSha, currentBranch, isClean, commitsBetween, commitTrailers } from './git.mjs';
+import { createStore, newState, newSpecState, LockHeldError, isPidAlive } from './state-store.mjs';
+import { git, repoRootOf, headSha, currentBranch, isClean, isAncestor, commitsBetween, commitTrailers, checkpointCommit, updateRef, tempIndexDiff } from './git.mjs';
 import { getAdapter } from './adapters/index.mjs';
 import { runIteration } from './loop-engine.mjs';
 import { createPauseController } from './pause.mjs';
-import { preflightCommitMsg, closureMessageFor, closeSpec } from './closure.mjs';
+import { preflightCommitMsg, closureMessageFor, closeSpec, reconcileClosing } from './closure.mjs';
+import { checkTamper } from './tamper.mjs';
+import { runScopeGate } from './gates/scope.mjs';
 import { sharedStartup } from './startup.mjs';
 
 /** @typedef {import('./types.mjs').State} State */
@@ -456,3 +458,206 @@ export async function goalStatus({ cwd }) {
   }
 }
 
+
+/**
+ * `nyitl pause` (design §5.9): asks the live runner to pause. Writes nothing
+ * when no runner holds the lock.
+ * @param {{cwd: string}} args
+ * @returns {Promise<{exitCode: 0|1, message: string}>}
+ */
+export async function pauseGoal({ cwd }) {
+  /** @param {string} message @returns {{exitCode: 1, message: string}} */
+  const refuse = (message) => ({ exitCode: 1, message });
+  const repo = await repoRootOf(cwd);
+  if (!repo) return refuse('nyitl pause must be started inside a git repository');
+  const store = createStore(repo);
+  const lock = await store.readLock();
+  if (!lock || !isPidAlive(lock.pid)) return refuse('no nyitl run is active here: nothing to pause');
+  await store.writeControl('pause');
+  try {
+    process.kill(lock.pid, 'SIGINT');
+  } catch (e) {
+    return refuse(`cannot signal the runner (pid ${lock.pid}): ${e instanceof Error ? e.message : String(e)}`);
+  }
+  return { exitCode: 0, message: `pause requested: the runner (pid ${lock.pid}) stops safely and exits with code 3` };
+}
+
+/**
+ * Paths changed by hand: the dirty paths, plus the files of the human
+ * commits made after the newest checkpoint.
+ * @param {string} repo
+ * @param {string|null} baseSha
+ * @returns {Promise<{paths: string[], humanCommitsOverCheckpoints: boolean}>}
+ */
+async function manualChangesOf(repo, baseSha) {
+  /** @type {Set<string>} */
+  const paths = new Set();
+  const status = await git(repo, ['status', '--porcelain', '-z', '--untracked-files=all']);
+  const records = status.stdout.split('\0').filter(Boolean);
+  for (let i = 0; i < records.length; i++) {
+    const code = records[i].slice(0, 2);
+    paths.add(records[i].slice(3));
+    if (code.includes('R') || code.includes('C')) i++;
+  }
+  let humanCommitsOverCheckpoints = false;
+  if (baseSha) {
+    const commits = await commitsBetween(repo, baseSha, 'HEAD');
+    let sawHuman = false;
+    for (const sha of commits) {
+      const isCheckpoint = Boolean((await commitTrailers(repo, sha))['Nyitl-Checkpoint']);
+      if (isCheckpoint) {
+        humanCommitsOverCheckpoints = sawHuman;
+        break;
+      }
+      sawHuman = true;
+      const files = await git(repo, ['diff-tree', '--no-commit-id', '-r', '-z', '--name-only', sha]);
+      for (const f of files.stdout.split('\0').filter(Boolean)) paths.add(f);
+    }
+  }
+  return { paths: [...paths].sort(), humanCommitsOverCheckpoints };
+}
+
+/**
+ * Commits the human's pending work as a `manual` checkpoint, with no Scope
+ * gate and no restore: human work is never reverted.
+ * @param {string} repo
+ * @param {string} specId
+ */
+async function manualCheckpoint(repo, specId) {
+  return checkpointCommit(repo, {
+    message: `chore(nyitl): manual changes during pause ${specId}`,
+    trailers: { 'Nyitl-Spec': specId, 'Nyitl-Checkpoint': 'manual' },
+  });
+}
+
+/**
+ * Crash recovery (`running`): closing first, then the persisted iteration is
+ * checked like a finished builder run (tamper, Scope, a `wip [crash]` checkpoint).
+ * @param {{repo: string, store: Store, config: ResolvedConfig, goalPath: string, state: State, index: Map<string, IndexedSpec>, log: (line: string) => void}} args
+ * @returns {Promise<{breakerReasons: string[]}>}
+ */
+async function recoverCrash({ repo, store, config, goalPath, state, index, log }) {
+  const closing = await reconcileClosing({ repo, store, config, state });
+  if (closing !== 'none') {
+    log(`recovered an interrupted closure: ${closing}`);
+    if (closing === 'finished') return { breakerReasons: [] };
+  }
+  const specId = state.currentSpec;
+  if (!specId) return { breakerReasons: [] };
+  const spec = index.get(specId);
+  const snapshot = await store.readActiveIteration();
+  /** @type {import('./types.mjs').Violation[]} */
+  let extra = [];
+  let iteration = state.specs[specId]?.iterations ?? 0;
+  if (snapshot) {
+    const tamper = await checkTamper({ repo, store, config, snapshot, ignoreLock: true });
+    if (tamper.breaker) return { breakerReasons: tamper.reasons };
+    extra = tamper.violations;
+    iteration = Math.max(iteration, snapshot.iteration);
+    state.specs[specId].iterations = iteration;
+  }
+  if (spec && (!(await isClean(repo)) || extra.length)) {
+    const diff = await tempIndexDiff(repo, store.paths.tmp);
+    const scope = await runScopeGate({ repo, store, spec, config, goalPath, changedFiles: diff.files, extraViolations: extra });
+    if (scope.violations.length) log(`crash recovery restored: ${scope.violations.map((v) => `${v.path ?? '(repository)'} [${v.rule}]`).join(', ')}`);
+    const sha = await checkpointCommit(repo, {
+      message: `chore(nyitl): checkpoint ${specId} iter ${iteration} wip [crash]`,
+      trailers: { 'Nyitl-Spec': specId, 'Nyitl-Iteration': String(iteration), 'Nyitl-Checkpoint': 'agent' },
+    });
+    await updateRef(repo, `refs/nyitl/checkpoints/${specId}/iter-${iteration}`, sha ?? /** @type {string} */ (await headSha(repo)));
+  }
+  await store.clearActiveIteration();
+  return { breakerReasons: [] };
+}
+
+/**
+ * `nyitl resume` (design §5.9).
+ * @param {{cwd: string, ackTamper?: boolean, maxIterations?: number|null, maxUsd?: number|null, pause?: PauseController,
+ *   log?: (line: string) => void, deps?: RunnerDeps}} opts
+ * @returns {Promise<RunResult>}
+ */
+export async function resumeGoal(opts) {
+  const log = opts.log ?? (() => {});
+  const deps = opts.deps ?? {};
+  const repo = await repoRootOf(opts.cwd);
+  if (!repo) return failure('nyitl resume must be started inside a git repository');
+  const store = createStore(repo);
+  const before = await store.readState();
+  if (!before) return failure('nothing to resume: start a goal with nyitl run');
+  if (before.status === 'idle' || before.status === 'awaiting-verification' || before.status === 'done') {
+    const next = before.status === 'awaiting-verification' ? 'nyitl verify' : 'nyitl run';
+    return failure(`nothing to resume: the goal ${before.goalId} is ${before.status}; use ${next}`);
+  }
+
+  /** @type {Awaited<ReturnType<typeof loadProject>>} */
+  let project;
+  try {
+    project = await loadProject(repo, repo, before.runOptions.goalPath);
+  } catch (e) {
+    return userError(e);
+  }
+  const { config, goalPath, index, goal } = project;
+
+  /** @type {Awaited<ReturnType<typeof sharedStartup>>} */
+  let startup;
+  try {
+    startup = await sharedStartup({ repo, store, config, reconcileVerifying: deps.reconcileVerifying, log });
+  } catch (e) {
+    return userError(e);
+  }
+  try {
+    const state = startup.state;
+    if (!state) return failure('nothing to resume: start a goal with nyitl run');
+    await store.deleteControl();
+    if ((await currentBranch(repo)) !== state.branch) return failure(`the goal ${state.goalId} runs on ${state.branch}: switch to it first`);
+    const active = state.currentSpec ? state.specs[state.currentSpec] : null;
+    if (active?.baseSha && !(await isAncestor(repo, active.baseSha, 'HEAD').catch(() => false))) {
+      return failure(`the base ${active.baseSha.slice(0, 12)} of ${state.currentSpec} is not an ancestor of HEAD: the history was rewritten; inspect it before resuming`);
+    }
+
+    /** @type {string[]} */
+    let manualChanges = [];
+    const specId = state.currentSpec;
+    if (state.status === 'paused' || (state.status === 'breaker' && state.breakerReason !== 'tamper')) {
+      const manual = await manualChangesOf(repo, active?.baseSha ?? null);
+      if (manual.humanCommitsOverCheckpoints) {
+        log('warning: human commits sit on top of earlier checkpoints; those checkpoints stay in history and their files are not re-checked by pre-commit at closure. Prefer leaving pause-time changes uncommitted: resume wraps them into one manual checkpoint.');
+      }
+      if (specId && !(await isClean(repo))) await manualCheckpoint(repo, specId);
+      manualChanges = manual.paths;
+      if (state.status === 'breaker' && active) active.stallCount = 0;
+    } else if (state.status === 'breaker') {
+      if (!opts.ackTamper) return failure('the run stopped on a tamper breaker: inspect the repository, then run nyitl resume --ack-tamper');
+      if (!(await isClean(repo))) return failure('the working tree must be clean to resume after a tamper breaker: revert or commit the leftovers first');
+      if (active) active.stallCount = 0;
+    } else if (state.status === 'failed') {
+      if (!(await isClean(repo))) return failure('the working tree must be clean to resume after a failure: commit or revert your changes first');
+    } else if (state.status === 'running') {
+      const recovered = await recoverCrash({ repo, store, config, goalPath, state, index, log });
+      if (recovered.breakerReasons.length) {
+        state.breakerReason = 'tamper';
+        state.status = 'breaker';
+        await store.writeState(state);
+        return { exitCode: 2, message: `tamper detected while recovering from a crash: ${recovered.breakerReasons.join(', ')}; inspect the repository, then run nyitl resume --ack-tamper` };
+      }
+    }
+
+    // CLI overrides go into the state only after the recovery checks above.
+    if (opts.maxIterations !== undefined && opts.maxIterations !== null) state.runOptions.maxIterations = opts.maxIterations;
+    if (opts.maxUsd !== undefined && opts.maxUsd !== null) state.runOptions.maxUsd = opts.maxUsd;
+    try {
+      resolveGoalBudget({ cli: { maxUsd: state.runOptions.maxUsd }, goal, config });
+      const spec = state.currentSpec ? index.get(state.currentSpec) : undefined;
+      if (spec) resolveSpecBudget({ cli: { maxIterations: state.runOptions.maxIterations }, spec, config });
+    } catch (e) {
+      return userError(e);
+    }
+    state.status = 'running';
+    state.breakerReason = null;
+    await reconcileStartup(repo, state, await loadSpecIndex(repo, config.paths.specs), goal);
+    await store.writeState(state);
+    return await runSpecs({ repo, store, config, goalPath, state, pause: opts.pause ?? createPauseController(), log, deps, manualChanges });
+  } finally {
+    await startup.release();
+  }
+}

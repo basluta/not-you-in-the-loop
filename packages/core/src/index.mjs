@@ -39,5 +39,5 @@ export { truncateHeader, wrapText, buildClosureMessage, buildVerdictMessage } fr
 export { signArgs, preflightCommitMsg, squashBase, closureMessageFor, closeSpec, reconcileClosing } from './closure.mjs';
 export { sharedStartup } from './startup.mjs';
 export {
-  runGoal, goalStatus, loadProject, reconcileStartup, applyUsage, runSpecs, checkSpecBudget, checkGoalBudget, updateStall,
+  runGoal, goalStatus, loadProject, reconcileStartup, applyUsage, runSpecs, checkSpecBudget, checkGoalBudget, updateStall, pauseGoal, resumeGoal,
 } from './goal-runner.mjs';
