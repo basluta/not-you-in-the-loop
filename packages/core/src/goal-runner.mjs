@@ -1,0 +1,385 @@
+// The goal runner (design §5.8): validates before writing anything, takes the
+// lock, runs the goal's specs in dependency order, closes each passing spec
+// and stops awaiting human verification.
+import { relative, resolve, sep } from 'node:path';
+import { loadConfig, resolveSpecBudget, resolveGoalBudget, ConfigError } from './config.mjs';
+import { loadSpecIndex, loadGoal, validateGraph, topoOrder, nextRunnable, goalStatusFromSpecs, explainBlocked, GraphError } from './spec-index.mjs';
+import { SpecParseError } from './spec-parser.mjs';
+import { createStore, newState, newSpecState, LockHeldError } from './state-store.mjs';
+import { git, repoRootOf, headSha, currentBranch, isClean, commitsBetween, commitTrailers } from './git.mjs';
+import { getAdapter } from './adapters/index.mjs';
+import { runIteration } from './loop-engine.mjs';
+import { createPauseController } from './pause.mjs';
+import { preflightCommitMsg, closureMessageFor, closeSpec } from './closure.mjs';
+import { sharedStartup } from './startup.mjs';
+
+/** @typedef {import('./types.mjs').State} State */
+/** @typedef {import('./types.mjs').Goal} Goal */
+/** @typedef {import('./types.mjs').IndexedSpec} IndexedSpec */
+/** @typedef {import('./types.mjs').ResolvedConfig} ResolvedConfig */
+/** @typedef {import('./types.mjs').RunOptions} RunOptions */
+/** @typedef {import('./types.mjs').Gate} Gate */
+/** @typedef {import('./types.mjs').BreakerReason} BreakerReason */
+/** @typedef {import('./state-store.mjs').Store} Store */
+/** @typedef {import('./pause.mjs').PauseController} PauseController */
+/** @typedef {import('./startup.mjs').ReconcileVerifying} ReconcileVerifying */
+/** @typedef {{exitCode: 0|1|2|3|4, message: string}} RunResult */
+/** @typedef {{auditorGate?: Gate, dbGate?: Gate, reconcileVerifying?: ReconcileVerifying}} RunnerDeps */
+
+const INTERRUPTED = ['paused', 'breaker', 'running', 'failed'];
+
+/** @param {string} message @returns {RunResult} */
+const failure = (message) => ({ exitCode: 1, message });
+
+/**
+ * The repo-relative goal path, `/`-separated.
+ * @param {string} repo
+ * @param {string} cwd
+ * @param {string|undefined} goalPath
+ * @param {ResolvedConfig} config
+ */
+function goalPathOf(repo, cwd, goalPath, config) {
+  if (!goalPath) return `${config.paths.specs}/GOAL.json`;
+  return relative(repo, resolve(cwd, goalPath)).split(sep).join('/');
+}
+
+/**
+ * Loads config, spec index and goal, and validates the graph.
+ * @param {string} repo
+ * @param {string} cwd
+ * @param {string|undefined} goalPathOpt
+ * @returns {Promise<{config: ResolvedConfig, goalPath: string, index: Map<string, IndexedSpec>, goal: Goal}>}
+ */
+export async function loadProject(repo, cwd, goalPathOpt) {
+  const config = await loadConfig(repo);
+  const goalPath = goalPathOf(repo, cwd, goalPathOpt, config);
+  const index = await loadSpecIndex(repo, config.paths.specs);
+  const goal = await loadGoal(repo, goalPath);
+  validateGraph(index, goal);
+  return { config, goalPath, index, goal };
+}
+
+/**
+ * Errors the user can act on become exit 1 with their message.
+ * @param {unknown} e
+ * @returns {RunResult}
+ */
+export function userError(e) {
+  if (e instanceof ConfigError || e instanceof GraphError || e instanceof SpecParseError) return failure(e.message);
+  if (e instanceof LockHeldError) return failure(`${e.message}: wait for it to finish, or stop it with nyitl pause`);
+  throw e;
+}
+
+/**
+ * Why `targetSpec` cannot run now, or null.
+ * @param {Map<string, IndexedSpec>} index
+ * @param {Goal} goal
+ * @param {string} targetSpec
+ */
+function targetProblem(index, goal, targetSpec) {
+  if (!goal.specs.includes(targetSpec)) return `${targetSpec} is not in the goal ${goal.id}`;
+  const status = index.get(targetSpec)?.parsed.frontmatter.status;
+  if (status !== 'ready') return `${targetSpec} is ${status}, not ready`;
+  if (nextRunnable(index, goal, { targetSpec }) !== targetSpec) {
+    const waiting = explainBlocked(index, goal).find((l) => l.startsWith(`${targetSpec} `));
+    return waiting ?? `${targetSpec} cannot run yet`;
+  }
+  return null;
+}
+
+/**
+ * Brings the cached state in line with disk: spec statuses from frontmatter,
+ * and the active spec's iteration counter from its checkpoint trailers.
+ * @param {string} repo
+ * @param {State} state
+ * @param {Map<string, IndexedSpec>} index
+ * @param {Goal} goal
+ */
+export async function reconcileStartup(repo, state, index, goal) {
+  for (const id of goal.specs) {
+    const specState = (state.specs[id] ??= newSpecState());
+    const status = index.get(id)?.parsed.frontmatter.status;
+    if (status) specState.status = status;
+  }
+  const active = state.currentSpec ? state.specs[state.currentSpec] : null;
+  if (active?.baseSha) {
+    let newest = 0;
+    for (const sha of await commitsBetween(repo, active.baseSha, 'HEAD')) {
+      const n = Number((await commitTrailers(repo, sha))['Nyitl-Iteration']?.[0]);
+      if (Number.isInteger(n) && n > newest) newest = n;
+    }
+    active.iterations = Math.max(active.iterations, newest);
+  }
+}
+
+/**
+ * Adds an iteration's usage to the spec and goal totals; unknown figures
+ * bump the round's null counters instead.
+ * @param {State} state
+ * @param {string} specId
+ * @param {{tokens: number|null, costUsd: number|null}} usage
+ */
+export function applyUsage(state, specId, usage) {
+  const s = state.specs[specId];
+  s.iterations += 1;
+  state.totals.iterations += 1;
+  if (usage.tokens === null) s.roundNullUsage.tokens += 1;
+  else {
+    s.tokens += usage.tokens;
+    state.totals.tokens += usage.tokens;
+  }
+  if (usage.costUsd === null) s.roundNullUsage.costUsd += 1;
+  else {
+    s.costUsd += usage.costUsd;
+    state.totals.costUsd += usage.costUsd;
+  }
+}
+
+/**
+ * The end-of-run status and exit code when nothing is runnable.
+ * @param {Map<string, IndexedSpec>} index
+ * @param {Goal} goal
+ * @returns {{status: 'done'|'awaiting-verification'|'idle', result: RunResult}}
+ */
+function finalStatus(index, goal) {
+  const status = goalStatusFromSpecs(index, goal);
+  if (status === 'done') return { status, result: { exitCode: 0, message: `goal ${goal.id} is done: every spec passed human verification` } };
+  if (status === 'awaiting-verification') {
+    const awaiting = goal.specs.filter((id) => index.get(id)?.parsed.frontmatter.status === 'built');
+    return { status, result: { exitCode: 4, message: `machine work finished; awaiting human verification: ${awaiting.join(', ')} (run nyitl verify)` } };
+  }
+  const blocked = explainBlocked(index, goal);
+  return { status, result: { exitCode: 0, message: `nothing to run${blocked.length ? `: ${blocked.join('; ')}` : ''}` } };
+}
+
+/**
+ * The spec loop shared by `run` and `resume`. Holds the lock until it returns.
+ * @param {{repo: string, store: Store, config: ResolvedConfig, goalPath: string, state: State, pause: PauseController,
+ *   log: (line: string) => void, deps: RunnerDeps, manualChanges?: string[]}} args
+ * @returns {Promise<RunResult>}
+ */
+export async function runSpecs({ repo, store, config, goalPath, state, pause, log, deps, manualChanges = [] }) {
+  const opts = state.runOptions;
+  let pendingManual = manualChanges;
+  /** @param {State['status']} status */
+  const setStatus = async (status) => {
+    state.status = status;
+    await store.writeState(state);
+  };
+  try {
+    for (;;) {
+      if (pause.requested || (await store.consumeControl())) {
+        await setStatus('paused');
+        return { exitCode: 3, message: 'paused between iterations; continue with nyitl resume' };
+      }
+      const index = await loadSpecIndex(repo, config.paths.specs);
+      const goal = await loadGoal(repo, goalPath);
+      const specId = state.currentSpec ?? nextRunnable(index, goal, { targetSpec: opts.targetSpec });
+      if (!specId) {
+        const end = finalStatus(index, goal);
+        await setStatus(end.status);
+        return end.result;
+      }
+      const spec = /** @type {IndexedSpec} */ (index.get(specId));
+      const specState = (state.specs[specId] ??= newSpecState());
+      if (state.currentSpec !== specId) {
+        state.currentSpec = specId;
+        specState.baseSha ??= await headSha(repo);
+        await store.writeState(state);
+        log(`${specId}: starting (round ${specState.round})`);
+      }
+
+      // Preconditions of every iteration.
+      if ((await currentBranch(repo)) !== state.branch) {
+        await setStatus('failed');
+        return failure(`the current branch is not ${state.branch}; switch back to it and run nyitl resume`);
+      }
+      if (!(await isClean(repo))) {
+        await setStatus('failed');
+        return failure('the working tree changed outside the loop; commit or revert the changes and run nyitl resume');
+      }
+      await git(repo, ['reset', '-q']);
+
+      const iteration = specState.iterations + 1;
+      const budget = resolveSpecBudget({ cli: { maxIterations: opts.maxIterations }, spec, config });
+      const adapterName = opts.adapter ?? config.builder.adapter;
+      const adapterOptions = adapterName === config.builder.adapter ? config.builder.options : {};
+      const r = await runIteration({
+        repo, store, config, spec, goalPath, state, iteration,
+        adapter: getAdapter(adapterName, adapterOptions),
+        builderInfo: { adapter: adapterName, model: typeof adapterOptions.model === 'string' ? adapterOptions.model : null },
+        pause, budget, manualChanges: pendingManual, deps,
+      });
+      pendingManual = [];
+      applyUsage(state, specId, r.usage);
+      log(`${specId} iteration ${iteration}: ${r.verdict}`);
+
+      if (r.verdict === 'breaker') {
+        state.breakerReason = 'tamper';
+        await setStatus('breaker');
+        return { exitCode: 2, message: `tamper breaker on ${specId}: ${r.receipt.warnings.join('; ')}. Inspect the repository, then run nyitl resume --ack-tamper` };
+      }
+      if (r.verdict === 'paused') {
+        await setStatus('paused');
+        return { exitCode: 3, message: `paused during ${specId} iteration ${iteration}; continue with nyitl resume` };
+      }
+      if (r.verdict === 'pass') {
+        await store.writeState(state);
+        const closed = await closeSpec({ repo, store, config, state, spec, iteration, receipt: r.receipt });
+        if (closed.outcome === 'built') {
+          log(`${specId}: built`);
+          continue;
+        }
+        if (closed.outcome === 'fatal') {
+          await setStatus('failed');
+          return failure(`cannot close ${specId}: ${closed.receipt.gates.at(-1)?.details ?? 'closure failed'}\n${closed.output}`.trim());
+        }
+        log(`${specId}: the closure commit was rejected by pre-commit; another iteration will fix it`);
+      }
+      await store.writeState(state);
+    }
+  } catch (e) {
+    state.status = 'failed';
+    await store.writeState(state).catch(() => {});
+    if (e instanceof ConfigError || e instanceof GraphError || e instanceof SpecParseError) return failure(e.message);
+    throw e;
+  }
+}
+
+/**
+ * `nyitl run` (design §5.8).
+ * @param {{cwd: string, goalPath?: string, targetSpec?: string|null, adapter?: string|null, maxIterations?: number|null,
+ *   maxUsd?: number|null, dryRun?: boolean, pause?: PauseController, log?: (line: string) => void, deps?: RunnerDeps}} opts
+ * @returns {Promise<RunResult>}
+ */
+export async function runGoal(opts) {
+  const log = opts.log ?? (() => {});
+  const deps = opts.deps ?? {};
+  const repo = await repoRootOf(opts.cwd);
+  if (!repo) return failure('nyitl run must be started inside a git repository');
+  if (!(await headSha(repo)) || !(await currentBranch(repo))) return failure('nyitl run needs a branch with at least one commit');
+
+  /** @type {Awaited<ReturnType<typeof loadProject>>} */
+  let project;
+  try {
+    project = await loadProject(repo, opts.cwd, opts.goalPath);
+  } catch (e) {
+    return userError(e);
+  }
+  const { config, goalPath, index, goal } = project;
+  const ignored = await git(repo, ['check-ignore', '-q', '.nyitl/state.json'], { allowFail: true });
+  if (ignored.code !== 0) return failure('add .nyitl/ to .gitignore (nyitl init does it)');
+
+  const targetSpec = opts.targetSpec ?? null;
+  if (targetSpec) {
+    const problem = targetProblem(index, goal, targetSpec);
+    if (problem) return failure(problem);
+  }
+  /** @type {RunOptions} */
+  const runOptions = { goalPath, targetSpec, adapter: opts.adapter ?? null, maxIterations: opts.maxIterations ?? null, maxUsd: opts.maxUsd ?? null };
+  let goalBudget;
+  try {
+    goalBudget = resolveGoalBudget({ cli: { maxUsd: runOptions.maxUsd }, goal, config });
+  } catch (e) {
+    return userError(e);
+  }
+
+  // Everything below is checked before any write: no branch, no lock, no state.
+  const toRun = topoOrder(index, goal.specs).filter((id) => index.get(id)?.parsed.frontmatter.status === 'ready' && (!targetSpec || id === targetSpec));
+  /** @type {string[]} */
+  const preflight = [];
+  let preflightOk = true;
+  for (const id of toRun) {
+    const spec = /** @type {IndexedSpec} */ (index.get(id));
+    const r = await preflightCommitMsg({ repo, message: closureMessageFor({ config, spec, specState: newSpecState() }) });
+    preflight.push(`preflight ${id}: ${r.ok ? 'ok' : `commit-msg rejects the closure message\n${r.output.trim()}`}`);
+    preflightOk = preflightOk && r.ok;
+  }
+
+  if (opts.dryRun) {
+    const lines = [`goal ${goal.id} (${goalPath})`, `order: ${topoOrder(index, goal.specs).map((id) => `${id} (${index.get(id)?.parsed.frontmatter.status})`).join(', ')}`];
+    for (const id of toRun) {
+      try {
+        const b = resolveSpecBudget({ cli: { maxIterations: runOptions.maxIterations }, spec: /** @type {IndexedSpec} */ (index.get(id)), config });
+        lines.push(`${id} budget: ${Object.entries(b).map(([k, v]) => `${k}=${v}`).join(' ')}`);
+      } catch (e) {
+        return userError(e);
+      }
+    }
+    lines.push(`goal budget: max_tokens=${goalBudget.max_tokens ?? 'unlimited'} max_usd=${goalBudget.max_usd ?? 'unlimited'}`);
+    lines.push(...preflight);
+    return { exitCode: preflightOk ? 0 : 1, message: lines.join('\n') };
+  }
+  if (!preflightOk) return failure(preflight.filter((l) => !l.endsWith(': ok')).join('\n'));
+
+  const store = createStore(repo);
+  const existing = await store.readState();
+  /** @param {State|null} s */
+  const refusal = async (s) => {
+    if (s && INTERRUPTED.includes(s.status)) return `the goal ${s.goalId} is ${s.status}: continue it with nyitl resume`;
+    if (s && s.goalId !== goal.id && s.status !== 'done') return `.nyitl/state.json belongs to the unfinished goal ${s.goalId}; finish it first`;
+    const continuing = s && s.goalId === goal.id;
+    if (continuing && (await currentBranch(repo)) !== s.branch) return `the goal ${goal.id} runs on ${s.branch}: switch to it first`;
+    if (!continuing) {
+      const branchExists = await git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/nyitl/${goal.id}`], { allowFail: true });
+      if (branchExists.code === 0) return `the branch nyitl/${goal.id} exists without matching state: rename or delete it first`;
+    }
+    return null;
+  };
+  const refused = await refusal(existing);
+  if (refused) return failure(refused);
+  if (!(await isClean(repo))) return failure('the working tree must be clean before nyitl run: commit or stash your changes');
+
+  /** @type {Awaited<ReturnType<typeof sharedStartup>>} */
+  let startup;
+  try {
+    startup = await sharedStartup({ repo, store, config, reconcileVerifying: deps.reconcileVerifying, log });
+  } catch (e) {
+    return userError(e);
+  }
+  try {
+    const again = await refusal(startup.state);
+    if (again) return failure(again);
+    await store.deleteControl();
+    /** @type {State} */
+    let state;
+    if (startup.state && startup.state.goalId === goal.id) {
+      state = startup.state;
+      state.runOptions = runOptions;
+      state.breakerReason = null;
+    } else {
+      const branch = `nyitl/${goal.id}`;
+      await git(repo, ['switch', '-q', '-c', branch]);
+      state = newState({ goalId: goal.id, branch, runOptions });
+    }
+    state.status = 'running';
+    await reconcileStartup(repo, state, index, goal);
+    await store.writeState(state);
+    return await runSpecs({ repo, store, config, goalPath, state, pause: opts.pause ?? createPauseController(), log, deps });
+  } finally {
+    await startup.release();
+  }
+}
+
+/**
+ * The state and what awaits the human, read-only.
+ * @param {{cwd: string}} args
+ * @returns {Promise<{state: State|null, awaiting: string[], blocked: string[]}>}
+ */
+export async function goalStatus({ cwd }) {
+  const repo = await repoRootOf(cwd);
+  if (!repo) return { state: null, awaiting: [], blocked: [] };
+  const state = await createStore(repo).readState();
+  try {
+    const { index, goal } = await loadProject(repo, repo, state?.runOptions.goalPath);
+    return {
+      state,
+      awaiting: goal.specs.filter((id) => index.get(id)?.parsed.frontmatter.status === 'built'),
+      blocked: explainBlocked(index, goal),
+    };
+  } catch (e) {
+    if (e instanceof ConfigError || e instanceof GraphError || e instanceof SpecParseError) return { state, awaiting: [], blocked: [e.message] };
+    throw e;
+  }
+}
+

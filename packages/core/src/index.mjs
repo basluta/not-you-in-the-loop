@@ -37,3 +37,5 @@ export { createPauseController } from './pause.mjs';
 export { runIteration } from './loop-engine.mjs';
 export { truncateHeader, wrapText, buildClosureMessage, buildVerdictMessage } from './commit-message.mjs';
 export { signArgs, preflightCommitMsg, squashBase, closureMessageFor, closeSpec, reconcileClosing } from './closure.mjs';
+export { sharedStartup } from './startup.mjs';
+export { runGoal, goalStatus, loadProject, reconcileStartup, applyUsage, runSpecs } from './goal-runner.mjs';
