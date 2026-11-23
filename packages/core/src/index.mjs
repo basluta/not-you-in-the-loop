@@ -9,3 +9,6 @@ export {
   ConfigError, CONFIG_FILE, DEFAULT_SPEC_BUDGET, resolveConfig, loadConfig,
   resolveSpecBudget, resolveGoalBudget, resolveVerifyCommands, globalDeny,
 } from './config.mjs';
+export {
+  GraphError, loadSpecIndex, loadGoal, validateGraph, topoOrder, nextRunnable, goalStatusFromSpecs, dependentsOf, explainBlocked,
+} from './spec-index.mjs';
