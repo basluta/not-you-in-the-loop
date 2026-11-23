@@ -35,3 +35,5 @@ export { auditorGate } from './gates/auditor.mjs';
 export { runCustomGates } from './gates/custom.mjs';
 export { createPauseController } from './pause.mjs';
 export { runIteration } from './loop-engine.mjs';
+export { truncateHeader, wrapText, buildClosureMessage, buildVerdictMessage } from './commit-message.mjs';
+export { signArgs, preflightCommitMsg, squashBase, closureMessageFor, closeSpec, reconcileClosing } from './closure.mjs';
