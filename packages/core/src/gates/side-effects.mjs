@@ -1,7 +1,8 @@
 // The verify side-effect check (design §5.5 step 6.5). Code run by `verify` is
 // agent code, so after it the engine checks tamper, the locked files and the
 // tree against the post-Scope tree again, restoring what is out of scope.
-import { existsSync } from 'node:fs';
+import { constants } from 'node:fs';
+import { lstat, readlink, access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { matchAny } from '../glob.mjs';
 import { git, treeDiff, worktreeTree } from '../git.mjs';
@@ -16,8 +17,10 @@ import { scopeViolations, restorePaths, isCaseInsensitive, describeViolations } 
 /** @typedef {import('../state-store.mjs').Store} Store */
 
 /**
- * Locked files whose bytes differ from HEAD (changed or deleted). Blob ids are
- * compared, with `--no-filters` so the raw bytes on disk are hashed.
+ * Locked files that differ from HEAD: deleted, replaced by another kind of
+ * entry (directory, FIFO, symlink), unreadable, or with other content. Regular
+ * files are hashed the way git compares them (with the repository's filters),
+ * and never opened unless they are readable regular files.
  * @param {string} repo
  * @param {string[]} locked
  * @returns {Promise<string[]>}
@@ -26,26 +29,46 @@ async function modifiedLockedFiles(repo, locked) {
   if (locked.length === 0) return [];
   const ci = { caseInsensitive: await isCaseInsensitive(repo) };
   const listed = await git(repo, ['ls-tree', '-r', '-z', 'HEAD']);
-  /** @type {{path: string, oid: string}[]} */
-  const entries = [];
-  for (const record of listed.stdout.split('\0').filter(Boolean)) {
-    const tab = record.indexOf('\t');
-    const [, type, oid] = record.slice(0, tab).split(' ');
-    const path = record.slice(tab + 1);
-    if (type === 'blob' && matchAny(locked, path, ci)) entries.push({ path, oid });
-  }
   /** @type {string[]} */
   const out = [];
-  const present = [];
-  for (const e of entries) {
-    if (existsSync(join(repo, e.path))) present.push(e);
-    else out.push(e.path);
+  /** @type {{path: string, oid: string}[]} */
+  const toHash = [];
+  for (const record of listed.stdout.split('\0').filter(Boolean)) {
+    const tab = record.indexOf('\t');
+    const [mode, type, oid] = record.slice(0, tab).split(' ');
+    const path = record.slice(tab + 1);
+    if (type !== 'blob' || !matchAny(locked, path, ci)) continue;
+    const abs = join(repo, path);
+    let st;
+    try {
+      st = await lstat(abs);
+    } catch {
+      out.push(path);
+      continue;
+    }
+    if (mode === '120000') {
+      const target = (await git(repo, ['cat-file', 'blob', oid])).stdout;
+      if (!st.isSymbolicLink() || (await readlink(abs)) !== target) out.push(path);
+      continue;
+    }
+    if (!st.isFile()) {
+      out.push(path);
+      continue;
+    }
+    try {
+      await access(abs, constants.R_OK);
+    } catch {
+      out.push(path);
+      continue;
+    }
+    toHash.push({ path, oid });
   }
-  if (present.length) {
-    const hashed = await git(repo, ['hash-object', '--no-filters', '--stdin-paths'], { input: `${present.map((e) => e.path).join('\n')}\n` });
+  for (let i = 0; i < toHash.length; i += 200) {
+    const chunk = toHash.slice(i, i + 200);
+    const hashed = await git(repo, ['hash-object', '--', ...chunk.map((e) => e.path)]);
     const oids = hashed.stdout.split('\n').filter(Boolean);
-    present.forEach((e, i) => {
-      if (oids[i] !== e.oid) out.push(e.path);
+    chunk.forEach((e, j) => {
+      if (oids[j] !== e.oid) out.push(e.path);
     });
   }
   return out.sort();
@@ -70,15 +93,20 @@ export async function runSideEffectsGate({ repo, store, config, spec, goalPath, 
   }
   await git(repo, ['reset', '-q']);
 
+  const ci = await isCaseInsensitive(repo);
   const lockedChanged = await modifiedLockedFiles(repo, spec.parsed.frontmatter.scope.locked);
   for (const path of lockedChanged) violations.push({ path, rule: 'locked-modified' });
+  // Locked files go back first, so whatever replaced them cannot disturb the tree scan.
+  await restorePaths(repo, lockedChanged);
 
   const changed = await treeDiff(repo, postScopeTree, await worktreeTree(repo, store.paths.tmp));
   const scope = await scopeViolations({ repo, spec, config, goalPath, changedFiles: changed });
+  const fold = (/** @type {string} */ p) => (ci ? p.toLowerCase() : p);
+  const changedLocked = new Set(lockedChanged.map(fold));
   for (const v of scope.violations) {
-    if (!(v.rule === 'locked' && lockedChanged.includes(/** @type {string} */ (v.path)))) violations.push(v);
+    if (!(v.rule === 'locked' && changedLocked.has(fold(/** @type {string} */ (v.path))))) violations.push(v);
   }
-  await restorePaths(repo, [...new Set([...scope.restore, ...lockedChanged])]);
+  await restorePaths(repo, scope.restore);
 
   const failed = violations.length > 0;
   return {

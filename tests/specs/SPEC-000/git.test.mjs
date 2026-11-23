@@ -318,3 +318,24 @@ test('commitTrailers strips CR from CRLF messages', async () => {
     await repo.cleanup();
   }
 });
+
+test('special files that git cannot record are removed and reported, not fatal', async () => {
+  const repo = await makeRepo({ files: { 'a.txt': 'a\n', 'src/tracked.txt': 't\n' } });
+  try {
+    const { execFileSync } = await import('node:child_process');
+    execFileSync('mkfifo', [join(repo.dir, 'untracked pipe')]);
+    await rm(join(repo.dir, 'src', 'tracked.txt'));
+    execFileSync('mkfifo', [join(repo.dir, 'src', 'tracked.txt')]);
+    await repo.write('src/ok.txt', 'ok\n');
+    const d = await tempIndexDiff(repo.dir, tmp(repo));
+    assert.deepEqual(byPath(d.files), [{ status: 'A', path: 'src/ok.txt' }, { status: 'D', path: 'src/tracked.txt' }]);
+    assert.deepEqual(d.removedSpecial, ['src/tracked.txt']);
+    assert.equal(await repo.exists('src/tracked.txt'), false);
+    assert.equal(await repo.exists('untracked pipe'), true, 'git ignores untracked special files');
+    await rm(join(repo.dir, 'a.txt'));
+    execFileSync('mkfifo', [join(repo.dir, 'a.txt')]);
+    assert.match(await worktreeTree(repo.dir, tmp(repo)), /^[0-9a-f]{40}$/);
+  } finally {
+    await repo.cleanup();
+  }
+});

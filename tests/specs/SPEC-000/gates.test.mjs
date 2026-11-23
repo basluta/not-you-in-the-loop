@@ -224,3 +224,97 @@ test('the locked byte check sees binary changes that decode to the same text', a
     await repo.cleanup();
   }
 });
+
+test('locked files replaced by a directory, symlink, FIFO or unreadable file are caught and restored', async () => {
+  const cases = {
+    delete: 'rm tests/locked.test.mjs',
+    directory: 'rm tests/locked.test.mjs && mkdir -p tests/locked.test.mjs/inner',
+    symlink: 'cp tests/locked.test.mjs /tmp/nyitl-locked-copy-$$ && rm tests/locked.test.mjs && ln -s /tmp/nyitl-locked-copy-$$ tests/locked.test.mjs',
+    fifo: 'rm tests/locked.test.mjs && mkfifo tests/locked.test.mjs',
+    unreadable: 'chmod 000 tests/locked.test.mjs',
+  };
+  for (const [name, command] of Object.entries(cases)) {
+    const f = await fixture();
+    try {
+      const { s } = await f.verify(command);
+      assert.deepEqual(s.violations, [{ path: 'tests/locked.test.mjs', rule: 'locked-modified' }], name);
+      assert.equal(await f.repo.read('tests/locked.test.mjs'), 'locked\n', name);
+    } finally {
+      await f.repo.cleanup();
+    }
+  }
+});
+
+test('an untouched locked symlink is not reported', async () => {
+  const repo = await makeRepo({ files: { 'tests/target.txt': 't\n' } });
+  try {
+    const { symlink } = await import('node:fs/promises');
+    await symlink('target.txt', join(repo.dir, 'tests/link.txt'));
+    await repo.git('add', '-A');
+    await repo.git('commit', '-qm', 'chore: link');
+    const text = specText({ allow: ['src/**'], locked: ['tests/link.txt'] });
+    const spec = { id: 'SPEC-001', path: 'specs/SPEC-001.md', text, parsed: parseSpec(text) };
+    const config = resolveConfig({});
+    const store = createStore(repo.dir);
+    const snapshot = await takeSnapshot({ repo: repo.dir, store, config, spec: 'SPEC-001', iteration: 1 });
+    const postScopeTree = await worktreeTree(repo.dir, store.paths.tmp);
+    const s = await runSideEffectsGate({ repo: repo.dir, store, config, spec, goalPath: 'specs/GOAL.json', snapshot, postScopeTree });
+    assert.deepEqual(s.violations, []);
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('test gate: pre-aborted, typecheck timeout, both passing, blank commands, one shared deadline', async () => {
+  const repo = await makeRepo();
+  try {
+    const ac = new AbortController();
+    ac.abort();
+    const pre = await runTestGate({ repo: repo.dir, commands: { test: 'touch ran' }, timeoutMs: 30000, signal: ac.signal });
+    assert.equal(pre.aborted, true);
+    assert.equal(await repo.exists('ran'), false);
+    const live = new AbortController().signal;
+    const slowType = await runTestGate({ repo: repo.dir, commands: { typecheck: 'sleep 5', test: 'touch ran' }, timeoutMs: 300, signal: live });
+    assert.equal(slowType.details, 'timeout');
+    assert.equal(await repo.exists('ran'), false);
+    const both = await runTestGate({ repo: repo.dir, commands: { typecheck: 'true', test: 'true' }, timeoutMs: 30000, signal: live });
+    assert.equal(both.status, 'pass');
+    assert.match(both.details, /typecheck and test/);
+    const blank = await runTestGate({ repo: repo.dir, commands: { typecheck: '  ', test: /** @type {any} */ (null) }, timeoutMs: 30000, signal: live });
+    assert.equal(blank.status, 'skip');
+    const started = Date.now();
+    const shared = await runTestGate({ repo: repo.dir, commands: { typecheck: 'sleep 0.6', test: 'sleep 0.6' }, timeoutMs: 900, signal: live });
+    assert.equal(shared.details, 'timeout', 'typecheck and test share one deadline');
+    assert.ok(Date.now() - started < 1500);
+    const mixed = await runTestGate({ repo: repo.dir, commands: { test: 'printf out; printf err >&2; exit 1' }, timeoutMs: 30000, signal: live });
+    assert.equal(mixed.output, 'out\nerr');
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('custom gates: ctx is forwarded, returned failures stop, skips do not, unnamed and aborted cases', async () => {
+  const ctx = /** @type {any} */ ({ marker: 42, signal: new AbortController().signal });
+  /** @type {any[]} */
+  const seen = [];
+  const results = await runCustomGates([
+    { name: 'a', run: async (c) => { seen.push(c); return { status: 'skip', details: 'nothing to do' }; } },
+    { name: 'b', run: async () => ({ status: 'fail', details: 'no' }) },
+    { name: 'c', run: async () => ({ status: 'pass', details: 'never' }) },
+  ], ctx);
+  assert.equal(seen[0], ctx);
+  assert.deepEqual(results.map((r) => r.status), ['skip', 'fail', 'skip']);
+  const unnamed = await runCustomGates([
+    { name: '', run: async () => ({ status: 'fail', details: 'x' }) },
+    { name: 'after', run: async () => ({ status: 'pass', details: 'ran' }) },
+  ], ctx);
+  assert.equal(unnamed[1].status, 'skip');
+  const circular = /** @type {any} */ ({ status: 'odd' });
+  circular.self = circular;
+  const odd = await runCustomGates([{ name: 'odd', run: async () => circular }], ctx);
+  assert.match(odd[0].details, /invalid result/);
+  const ac = new AbortController();
+  ac.abort();
+  const aborted = await runCustomGates([{ name: 'z', run: async () => ({ status: 'pass', details: 'ran' }) }], /** @type {any} */ ({ signal: ac.signal }));
+  assert.deepEqual(aborted.map((r) => [r.status, r.details]), [['skip', 'aborted']]);
+});

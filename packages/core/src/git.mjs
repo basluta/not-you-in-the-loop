@@ -193,11 +193,14 @@ function parseNumstat(out) {
 
 /**
  * Runs `fn` with a fresh temporary index holding HEAD plus every working-tree
- * change (`add -A`), so the real index is never touched.
+ * change (`add -A`), so the real index is never touched. Entries git cannot
+ * record (FIFOs, sockets or devices in place of tracked files, unreadable
+ * files) would make `add -A` fail: they are deleted and reported in
+ * `removedSpecial`, so an agent cannot stop the harness with one.
  * @template T
  * @param {string} repo
  * @param {string} tmpDir
- * @param {(env: Record<string, string>) => Promise<T>} fn
+ * @param {(env: Record<string, string>, removedSpecial: string[]) => Promise<T>} fn
  * @returns {Promise<T>}
  */
 async function withWorktreeIndex(repo, tmpDir, fn) {
@@ -205,11 +208,25 @@ async function withWorktreeIndex(repo, tmpDir, fn) {
   await mkdir(dir, { recursive: true });
   const index = join(dir, `index-${randomBytes(6).toString('hex')}`);
   const env = { GIT_INDEX_FILE: index };
+  /** @type {string[]} */
+  const removedSpecial = [];
   try {
     await git(repo, ['read-tree', 'HEAD'], { env });
-    // Case-only renames stay visible on case-insensitive filesystems.
-    await git(repo, ['-c', 'core.ignorecase=false', 'add', '-A'], { env });
-    return await fn(env);
+    for (let attempt = 0; ; attempt++) {
+      // Case-only renames stay visible on case-insensitive filesystems.
+      const added = await git(repo, ['-c', 'core.ignorecase=false', 'add', '-A'], { env, allowFail: true });
+      if (added.code === 0) break;
+      const special = [
+        ...[...added.stderr.matchAll(/^error: (.+): can only add regular files, symbolic links or git-directories$/gm)].map((m) => m[1]),
+        ...[...added.stderr.matchAll(/^error: unable to index file '(.+)'$/gm)].map((m) => m[1]),
+      ];
+      if (special.length === 0 || attempt >= 3) throw new GitError(`git add -A failed (exit ${added.code}): ${added.stderr.trim()}`, added.code, added.stderr);
+      for (const p of special) {
+        await rm(join(repo, p), { force: true });
+        removedSpecial.push(p);
+      }
+    }
+    return await fn(env, removedSpecial);
   } finally {
     await rm(index, { force: true });
     await rm(`${index}.lock`, { force: true });
@@ -220,14 +237,14 @@ async function withWorktreeIndex(repo, tmpDir, fn) {
  * The working tree's changes against HEAD, computed with a temporary index.
  * @param {string} repo
  * @param {string} tmpDir
- * @returns {Promise<{files: ChangedFile[], insertions: number, deletions: number, treeHash: string}>}
+ * @returns {Promise<{files: ChangedFile[], insertions: number, deletions: number, treeHash: string, removedSpecial: string[]}>}
  */
 export function tempIndexDiff(repo, tmpDir) {
-  return withWorktreeIndex(repo, tmpDir, async (env) => {
+  return withWorktreeIndex(repo, tmpDir, async (env, removedSpecial) => {
     const names = await git(repo, ['diff', '--cached', '-z', '--name-status', '-M', 'HEAD'], { env });
     const stats = await git(repo, ['diff', '--cached', '-z', '--numstat', '-M', 'HEAD'], { env });
     const tree = await git(repo, ['write-tree'], { env });
-    return { files: parseNameStatus(names.stdout), ...parseNumstat(stats.stdout), treeHash: firstLine(tree.stdout) };
+    return { files: parseNameStatus(names.stdout), ...parseNumstat(stats.stdout), treeHash: firstLine(tree.stdout), removedSpecial };
   });
 }
 

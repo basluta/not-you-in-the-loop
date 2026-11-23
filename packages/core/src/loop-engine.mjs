@@ -277,7 +277,9 @@ export async function runIteration(args) {
   if (tamper.breaker) return breaker(tamper.reasons);
 
   // 5. The iteration diff, with a temporary index.
-  diff = await tempIndexDiff(repo, store.paths.tmp);
+  const worktree = await tempIndexDiff(repo, store.paths.tmp);
+  diff = { files: worktree.files, insertions: worktree.insertions, deletions: worktree.deletions, treeHash: worktree.treeHash };
+  for (const p of worktree.removedSpecial) warnings.push(`removed ${p}: git cannot record FIFOs, sockets or devices`);
   ctx.changedFiles = diff.files;
 
   // 6.1 Scope: always runs, even after a crash or a pause.

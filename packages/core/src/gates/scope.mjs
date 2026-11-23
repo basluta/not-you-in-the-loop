@@ -91,7 +91,12 @@ export async function restorePaths(repo, paths, opts = {}) {
   /** @type {Set<string>} */
   const toRestore = new Set();
   for (const p of new Set(paths)) {
-    if (inSource.has(p)) toRestore.add(p);
+    if (inSource.has(p)) {
+      // Whatever sits there now (an unreadable file, a directory, a FIFO, a
+      // symlink) goes first; the restore writes it again from the source.
+      await rm(join(repo, p), { recursive: true, force: true });
+      toRestore.add(p);
+    }
     else {
       toDelete.push(p);
       const original = folded.get(p.toLowerCase());

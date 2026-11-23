@@ -12,12 +12,17 @@ import { runProcess, shellArgv } from '../process.mjs';
 export async function runTestGate({ repo, commands, timeoutMs, signal }) {
   /** @type {string[]} */
   const ran = [];
+  // typecheck and test share one deadline.
+  const deadline = Date.now() + timeoutMs;
   for (const key of /** @type {const} */ (['typecheck', 'test'])) {
     const command = commands[key];
-    if (command === undefined) continue;
+    if (typeof command !== 'string' || command.trim() === '') continue;
     if (signal.aborted) return { name: 'test', status: 'skip', details: 'aborted', aborted: true };
-    const r = await runProcess(shellArgv(command), { cwd: repo, timeoutMs, signal });
-    const output = `${r.stdoutTail}${r.stderrTail}`;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { name: 'test', status: 'fail', details: 'timeout', exitCode: null, aborted: false };
+    const r = await runProcess(shellArgv(command), { cwd: repo, timeoutMs: remaining, signal });
+    const sep = r.stdoutTail && r.stderrTail && !r.stdoutTail.endsWith('\n') ? '\n' : '';
+    const output = `${r.stdoutTail}${sep}${r.stderrTail}`;
     if (r.aborted) return { name: 'test', status: 'skip', details: 'aborted', output, exitCode: null, aborted: true };
     if (r.timedOut) return { name: 'test', status: 'fail', details: 'timeout', output, exitCode: null, aborted: false };
     if (r.exitCode !== 0) {
