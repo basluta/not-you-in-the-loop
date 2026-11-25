@@ -30,6 +30,8 @@ import { sharedStartup } from './startup.mjs';
 /** @typedef {{auditorGate?: Gate, dbGate?: Gate, reconcileVerifying?: ReconcileVerifying}} RunnerDeps */
 
 const INTERRUPTED = ['paused', 'breaker', 'running', 'failed'];
+/** Absorbs binary floating-point error in USD sums (0.7 - 0.2 < 0.5). */
+const USD_EPSILON = 1e-9;
 
 /** @param {string} message @returns {RunResult} */
 const failure = (message) => ({ exitCode: 1, message });
@@ -160,7 +162,7 @@ export function applyUsage(state, specId, usage) {
 export function checkSpecBudget(specState, budget) {
   if (specState.iterations - specState.roundStart.iterations >= budget.max_iterations) return 'max_iterations';
   if (specState.tokens - specState.roundStart.tokens >= budget.max_tokens) return 'max_tokens';
-  if (specState.costUsd - specState.roundStart.costUsd >= budget.max_usd) return 'max_usd';
+  if (specState.costUsd - specState.roundStart.costUsd + USD_EPSILON >= budget.max_usd) return 'max_usd';
   return null;
 }
 
@@ -172,7 +174,7 @@ export function checkSpecBudget(specState, budget) {
  */
 export function checkGoalBudget(state, goalBudget) {
   if (goalBudget.max_tokens !== null && state.totals.tokens >= goalBudget.max_tokens) return 'max_tokens';
-  if (goalBudget.max_usd !== null && state.totals.costUsd >= goalBudget.max_usd) return 'max_usd';
+  if (goalBudget.max_usd !== null && state.totals.costUsd + USD_EPSILON >= goalBudget.max_usd) return 'max_usd';
   return null;
 }
 
@@ -275,7 +277,9 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
         return failure(`cannot realign the git index: ${realigned.stderr.trim()}`);
       }
 
-      if (state.currentSpec !== specId) {
+      // A spec starts when it is new here or has no iteration yet in this round
+      // (a resume after a pre-spec goal breaker starts it again).
+      if (state.currentSpec !== specId || specState.iterations === specState.roundStart.iterations) {
         // Goal budgets are checked before a spec starts, so a sprint over budget spends nothing more.
         const over = checkGoalBudget(state, goalBudget);
         if (over) {

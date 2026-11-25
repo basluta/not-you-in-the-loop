@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeProject } from '../../helpers/repo.mjs';
 import { specText } from '../../helpers/spec-text.mjs';
-import { runGoal, checkSpecBudget, checkGoalBudget, updateStall } from '../../../packages/core/src/goal-runner.mjs';
+import { runGoal, resumeGoal, checkSpecBudget, checkGoalBudget, updateStall } from '../../../packages/core/src/goal-runner.mjs';
 import { createStore, newSpecState, newState } from '../../../packages/core/src/state-store.mjs';
 
 const OK = 'test "$(cat src/value.txt 2>/dev/null)" = ok';
@@ -35,7 +35,7 @@ const state = async (p) => /** @type {import('../../../packages/core/src/types.m
  */
 async function withBreakerProbe(p, probe) {
   const source = await p.read('nyitl.config.mjs');
-  await p.write('nyitl.config.mjs', `import { writeFileSync } from 'node:fs';\n${source.replace('export default {', `export default {\n  hooks: { onBreaker: (ctx, reason) => { writeFileSync(${JSON.stringify(probe)}, String(reason)); throw new Error('notifier down'); } },`)}`);
+  await p.write('nyitl.config.mjs', `import { writeFileSync } from 'node:fs';\n${source.replace('export default {', `export default {\n  hooks: { onBreaker: (ctx, reason) => { writeFileSync(${JSON.stringify(probe)}, JSON.stringify({ reason, spec: ctx.spec, status: ctx.state.status })); throw new Error('notifier down'); } },`)}`);
   await p.git('commit', '-qam', 'chore: breaker probe');
 }
 
@@ -66,6 +66,17 @@ test('stall: unchanged tree after restore counts; changed tree with new signatur
   updateStall(s, { postScopeTree: 'T3', preIterTree: 'T2', signature: 'b' });
   assert.equal(s.stallCount, 0);
   assert.equal(s.lastFailureSignature, 'b');
+  updateStall(s, { postScopeTree: 'T4', preIterTree: 'T3', signature: null });
+  updateStall(s, { postScopeTree: 'T5', preIterTree: 'T4', signature: null });
+  assert.equal(s.stallCount, 0, 'two unknown signatures are not a repeat');
+});
+
+test('USD budgets trip exactly at the limit despite floating-point drift', () => {
+  const usd = { ...newSpecState(), roundStart: { iterations: 0, tokens: 0, costUsd: 0.2 }, costUsd: 0.7 };
+  assert.equal(checkSpecBudget(usd, { ...budget, max_usd: 0.5 }), 'max_usd');
+  const g = newState({ goalId: 'G', branch: 'b', runOptions: /** @type {any} */ ({}) });
+  g.totals = { iterations: 2, tokens: 0, costUsd: 0.1 + 0.7 };
+  assert.equal(checkGoalBudget(g, { max_tokens: null, max_usd: 0.8 }), 'max_usd');
 });
 
 test('max_iterations trips after the configured failures', async () => {
@@ -82,7 +93,7 @@ test('max_iterations trips after the configured failures', async () => {
     assert.equal(s.status, 'breaker');
     assert.equal(s.breakerReason, 'max_iterations');
     assert.equal(s.specs['SPEC-001'].iterations, 2);
-    assert.equal(await readFile(probe, 'utf8'), 'max_iterations');
+    assert.deepEqual(JSON.parse(await readFile(probe, 'utf8')), { reason: 'max_iterations', spec: 'SPEC-001', status: 'breaker' });
     assert.ok(lines.some((l) => /onBreaker/.test(l) && /notifier down/.test(l)));
     assert.equal(existsSync(join(p.dir, '.nyitl', 'run.lock')), false);
   } finally {
@@ -149,15 +160,20 @@ test('stall: repeated signature trips at stall_limit 3', async () => {
 });
 
 test('tamper exits 2 with breakerReason tamper', async () => {
+  const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
+  const probe = join(probeDir, 'reason');
   const p = await project({ scenario: { iterations: [[{ git: ['config', 'alias.t', 'status'] }]] } });
   try {
+    await withBreakerProbe(p, probe);
     const r = await run(p);
+    assert.equal(JSON.parse(await readFile(probe, 'utf8')).reason, 'tamper');
     assert.equal(r.exitCode, 2);
     const s = await state(p);
     assert.equal(s.status, 'breaker');
     assert.equal(s.breakerReason, 'tamper');
   } finally {
     await p.cleanup();
+    await rm(probeDir, { recursive: true, force: true });
   }
 });
 
@@ -190,8 +206,8 @@ test('budgets of a round count from roundStart', async () => {
   }
 });
 
-test('repeated pre-commit retries trip max_iterations and stall', async () => {
-  const p = await project({ budget: { max_iterations: 3 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+test('repeated pre-commit retries trip max_iterations', async () => {
+  const p = await project({ budget: { max_iterations: 2, stall_limit: 9 }, scenario: { iterations: [1, 2, 3].map((n) => [{ write: 'src/value.txt', content: 'ok' }, { write: 'src/other.txt', content: `attempt ${n}` }]) } });
   try {
     const hook = join(p.dir, '.git', 'hooks', 'pre-commit');
     await writeFile(hook, '#!/bin/sh\nif git diff --cached --name-only | grep -q src/value.txt; then echo "value.txt is never good enough"; exit 1; fi\n');
@@ -199,8 +215,74 @@ test('repeated pre-commit retries trip max_iterations and stall', async () => {
     const r = await run(p);
     assert.equal(r.exitCode, 2, r.message);
     const s = await state(p);
-    assert.ok(['max_iterations', 'stall'].includes(String(s.breakerReason)));
-    assert.ok(s.specs['SPEC-001'].stallCount >= 1);
+    assert.equal(s.breakerReason, 'max_iterations');
+    assert.equal(s.specs['SPEC-001'].iterations, 2);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('repeated pre-commit retries with progress trip stall on the repeated signature', async () => {
+  const p = await project({ budget: { max_iterations: 8, stall_limit: 2 }, scenario: { iterations: [1, 2, 3, 4].map((n) => [{ write: 'src/value.txt', content: 'ok' }, { write: 'src/other.txt', content: `attempt ${n}` }]) } });
+  try {
+    const hook = join(p.dir, '.git', 'hooks', 'pre-commit');
+    await writeFile(hook, '#!/bin/sh\nif git diff --cached --name-only | grep -q src/value.txt; then echo "value.txt is never good enough"; exit 1; fi\n');
+    await chmod(hook, 0o755);
+    const r = await run(p);
+    assert.equal(r.exitCode, 2, r.message);
+    const s = await state(p);
+    assert.equal(s.breakerReason, 'stall');
+    assert.equal(s.specs['SPEC-001'].iterations, 3);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('the goal budget trips after a failure, and the CLI --max-usd counts', async () => {
+  const p = await project({ budget: { max_usd: 100 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'no' }, { usage: { costUsd: 3 } }]] } });
+  try {
+    const r = await runGoal({ cwd: p.dir, maxUsd: 2, log: () => {} });
+    assert.equal(r.exitCode, 2, r.message);
+    const s = await state(p);
+    assert.equal(s.breakerReason, 'max_usd');
+    assert.equal(s.specs['SPEC-001'].iterations, 1);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('stall counts iterations whose only changes Scope reverted', async () => {
+  const p = await project({ budget: { stall_limit: 2 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'no' }], [{ write: 'docs/a.txt', content: '1' }], [{ write: 'docs/b.txt', content: '2' }], [{ write: 'docs/c.txt', content: '3' }]] } });
+  try {
+    const r = await run(p);
+    assert.equal(r.exitCode, 2, r.message);
+    const s = await state(p);
+    assert.equal(s.breakerReason, 'stall');
+    assert.equal(s.specs['SPEC-001'].iterations, 3, 'iterations 2 and 3 changed nothing that survived Scope');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a pre-spec goal breaker is checked again on resume, and sets baseSha once the budget allows', async () => {
+  const p = await project({
+    specs: [
+      specText({ id: 'SPEC-001', allow: ['src/one/**'], verifyTest: 'test -f src/one/done' }),
+      specText({ id: 'SPEC-002', allow: ['src/two/**'], verifyTest: 'test -f src/two/done', dependsOn: ['SPEC-001'] }),
+    ],
+    goal: { id: 'GOAL-test', budget: { max_usd: 5 }, specs: ['SPEC-001', 'SPEC-002'] },
+    scenario: { iterations: [[{ write: 'src/one/done', content: '1' }, { usage: { costUsd: 6 } }], [{ write: 'src/two/done', content: '2' }]] },
+  });
+  try {
+    assert.equal((await run(p)).exitCode, 2);
+    const still = await resumeGoal({ cwd: p.dir, log: () => {} });
+    assert.equal(still.exitCode, 2, still.message);
+    assert.equal((await state(p)).specs['SPEC-002'].iterations, 0, 'no iteration while still over budget');
+    const r = await resumeGoal({ cwd: p.dir, maxUsd: 20, log: () => {} });
+    assert.equal(r.exitCode, 4, r.message);
+    const s = await state(p);
+    assert.match(String(s.specs['SPEC-002'].baseSha), /^[0-9a-f]{40}$/);
+    assert.match(await p.read('specs/SPEC-002.md'), /^status: built$/m);
   } finally {
     await p.cleanup();
   }
