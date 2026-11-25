@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-import { version } from '@nyitl/core';
+import { main } from '../src/main.mjs';
 
-const args = process.argv.slice(2);
-if (args.length === 1 && args[0] === '--version') {
-  process.stdout.write(`${version}\n`);
-  process.exit(0);
-}
-process.stderr.write('usage: nyitl --version\n');
-process.exit(1);
+const code = await main(process.argv.slice(2), {
+  stdin: process.stdin,
+  stdout: process.stdout,
+  stderr: process.stderr,
+  isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+  cwd: process.cwd(),
+});
+process.exit(code);
