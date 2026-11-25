@@ -15,6 +15,7 @@ import { preflightCommitMsg, closureMessageFor, closeSpec, reconcileClosing } fr
 import { checkTamper } from './tamper.mjs';
 import { runScopeGate } from './gates/scope.mjs';
 import { sharedStartup } from './startup.mjs';
+import { VerifyRefusal } from './verification.mjs';
 
 /** @typedef {import('./types.mjs').State} State */
 /** @typedef {import('./types.mjs').Goal} Goal */
@@ -73,7 +74,7 @@ export async function loadProject(repo, cwd, goalPathOpt) {
  * @returns {RunResult}
  */
 export function userError(e) {
-  if (e instanceof ConfigError || e instanceof GraphError || e instanceof SpecParseError) return failure(e.message);
+  if (e instanceof ConfigError || e instanceof GraphError || e instanceof SpecParseError || e instanceof VerifyRefusal) return failure(e.message);
   if (e instanceof LockHeldError) return failure(`${e.message}: wait for it to finish, or stop it with nyitl pause`);
   throw e;
 }

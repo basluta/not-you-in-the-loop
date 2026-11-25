@@ -140,7 +140,7 @@ async function finishVerdict({ repo, store, config, state, goal, commit }) {
     // on disk as well, so they are excluded by name.
     for (const id of dependentsOf(index, goal, v.spec)) {
       const sp = state.specs[id];
-      if (v.reopened.includes(id) || !sp || sp.round < 2 || index.get(id)?.parsed.frontmatter.status !== 'ready') continue;
+      if (id === v.spec || v.reopened.includes(id) || !sp || sp.round < 2 || index.get(id)?.parsed.frontmatter.status !== 'ready') continue;
       sp.reopenFeedback = [...sp.reopenFeedback, entry];
     }
   }
@@ -172,6 +172,12 @@ export async function recordVerdict({ repo, store, config, state, index, goal, s
   if (verdict === 'fail' && !note.trim()) throw new VerifyRefusal('a fail needs a note: say what you saw, so the next round can fix it');
   const problem = verificationProblem(index, goal, specId);
   if (problem) throw new VerifyRefusal(problem);
+  // Checked again now, not only when the session started: the human may have
+  // spent minutes checking, and a failed commit rolls the tree back.
+  const retry = note.trim() ? `\nYour note, to retry without retyping it:\n${note}` : '';
+  if (state.verifying) throw new VerifyRefusal(`a verdict on ${state.verifying.spec} is still pending: run nyitl verify again to reconcile it first${retry}`);
+  if ((await currentBranch(repo)) !== state.branch) throw new VerifyRefusal(`the goal ${state.goalId} runs on ${state.branch}: switch back to it before recording a verdict${retry}`);
+  if (!(await isClean(repo))) throw new VerifyRefusal(`the working tree changed while you were checking: commit or stash those changes, then record the verdict again${retry}`);
   const spec = /** @type {IndexedSpec} */ (index.get(specId));
   const round = state.specs[specId]?.round ?? 1;
   const reopened = verdict === 'fail' ? dependentsOf(index, goal, specId).filter((id) => index.get(id)?.parsed.frontmatter.status === 'built') : [];
@@ -196,12 +202,11 @@ export async function recordVerdict({ repo, store, config, state, index, goal, s
     await writeFile(msgFile, buildVerdictMessage({ frontmatter: spec.parsed.frontmatter, configTrailers: config.commit.trailers, specId, round, verdict, note, by, reopened }));
     const commit = await git(repo, ['commit', '-q', '--cleanup=verbatim', '-F', msgFile, ...signArgs(config)], { allowFail: true });
     if (commit.code !== 0) {
-      // The tree was clean seconds ago: nothing of the human's is lost.
+      // The tree was checked clean just before step 1: nothing of the human's is lost.
       await git(repo, ['reset', '-q', '--hard', preVerifyHead]);
       await git(repo, ['clean', '-q', '-fd']);
       state.verifying = null;
       await store.writeState(state);
-      const retry = note.trim() ? `\nYour note, to retry without retyping it:\n${note}` : '';
       throw new VerifyRefusal(`the verdict commit failed, so nothing was recorded:\n${`${commit.stdout}${commit.stderr}`.trim()}${retry}`);
     }
   } finally {
@@ -215,29 +220,44 @@ export async function recordVerdict({ repo, store, config, state, index, goal, s
 /**
  * Reconciles a verdict that crashed while being recorded. HEAD is compared
  * with `preVerifyHead` before any spec is read: before the commit the spec
- * files may be half-written, so the rollback never parses them.
- * - HEAD is the verdict commit: replay steps 4-6 (the index and goal are loaded here);
- * - anything else: `git reset --hard <preVerifyHead>` without `git clean`, so
- *   untracked files the human created after the crash survive.
+ * files may be half-written, so the rollback never parses them. Nothing is
+ * reset unless the state is exactly one of the two the crash can leave:
+ * - on another branch: refused, so that branch is never touched;
+ * - HEAD at `preVerifyHead` (before the commit): the specs folder is restored
+ *   from it, staged and on disk, and nothing else, so the human's other work,
+ *   tracked or untracked, survives;
+ * - the verdict commit right after `preVerifyHead` on HEAD's first-parent
+ *   line (even with commits on top): replay steps 4-6 from it;
+ * - anything else: refused, with what to do.
  * @param {{repo: string, store: Store, config: ResolvedConfig, state: State}} args
  * @returns {Promise<'none'|'replayed'|'rolledBack'>}
  */
 export async function reconcileVerifying({ repo, store, config, state }) {
   const v = state.verifying;
   if (!v) return 'none';
+  const branch = await currentBranch(repo);
+  if (branch !== state.branch) {
+    throw new VerifyRefusal(`a verdict on ${v.spec} was interrupted on ${state.branch}: switch back to ${state.branch} (now ${branch ? `on ${branch}` : 'detached'}) so nyitl can finish or undo it`);
+  }
   const head = await headSha(repo);
-  if (head && head !== v.preVerifyHead && (await isAncestor(repo, v.preVerifyHead, head).catch(() => false))) {
-    const t = await commitTrailers(repo, head);
-    if (t['Nyitl-Spec']?.includes(v.spec) && t['Nyitl-Round']?.includes(String(v.round)) && t['Nyitl-Verification']?.includes(v.verdict)) {
+  if (head === v.preVerifyHead) {
+    await git(repo, ['restore', '--source', v.preVerifyHead, '--staged', '--worktree', '--', config.paths.specs]);
+    state.verifying = null;
+    await store.writeState(state);
+    return 'rolledBack';
+  }
+  if (head && (await isAncestor(repo, v.preVerifyHead, head).catch(() => false))) {
+    const line = (await git(repo, ['rev-list', '--first-parent', '--reverse', `${v.preVerifyHead}..${head}`])).stdout.split('\n').filter(Boolean);
+    const first = line[0];
+    const parent = first ? (await git(repo, ['rev-parse', `${first}^`])).stdout.trim() : '';
+    const t = first && parent === v.preVerifyHead ? await commitTrailers(repo, first) : {};
+    if (first && t['Nyitl-Spec']?.includes(v.spec) && t['Nyitl-Round']?.includes(String(v.round)) && t['Nyitl-Verification']?.includes(v.verdict)) {
       const goal = await loadGoal(repo, state.runOptions.goalPath);
-      await finishVerdict({ repo, store, config, state, goal, commit: head });
+      await finishVerdict({ repo, store, config, state, goal, commit: first });
       return 'replayed';
     }
   }
-  await git(repo, ['reset', '-q', '--hard', v.preVerifyHead]);
-  state.verifying = null;
-  await store.writeState(state);
-  return 'rolledBack';
+  throw new VerifyRefusal(`HEAD moved while a verdict on ${v.spec} was pending, and it is not the verdict commit on top of ${v.preVerifyHead.slice(0, 12)}: inspect the history; to drop the pending verdict, reset ${state.branch} to ${v.preVerifyHead} yourself and run the command again`);
 }
 
 /**
