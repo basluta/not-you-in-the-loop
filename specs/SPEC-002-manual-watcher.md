@@ -28,13 +28,15 @@ The watcher lets the owner take over a spec by hand while the same verification 
 ## Requirements
 
 - **REQ-002-01** WHEN the owner runs `nyitl watch`, THE SYSTEM SHALL take the run lock, record `mode: manual` and its own PID as `watcherPid` in `state.json`, and watch the working tree for the current spec.
-- **REQ-002-02** IF `nyitl watch` starts while the goal status is `running` or another live process holds the run lock, THEN THE SYSTEM SHALL exit 1 without writing anything.
-- **REQ-002-03** WHEN the working tree changes and then stays unchanged for the debounce period (default 2 seconds), THE SYSTEM SHALL run the Test gate, the side-effect check, the custom gates and the auditor on the current spec and write a manual receipt.
+- **REQ-002-02** IF the goal status is `running`, or another live process holds the run lock, at the start of `nyitl watch`, THEN THE SYSTEM SHALL exit 1 without writing anything.
+- **REQ-002-03** WHEN the working tree changes and then stays unchanged for the debounce period (default 2 seconds), THE SYSTEM SHALL run the DB gate, the Test gate, the side-effect check, the custom gates and the auditor on the current spec, and write a manual receipt holding the tree hash it checked.
 - **REQ-002-04** THE SYSTEM SHALL never restore or revert a change made by the human, and SHALL report scope violations as warnings in the manual receipt instead.
 - **REQ-002-05** THE SYSTEM SHALL count no builder iteration for a manual receipt, and SHALL add the auditor's usage to the goal budget.
 - **REQ-002-06** WHEN every gate passes on the human's work, THE SYSTEM SHALL say that `nyitl watch --close` closes the spec through the same closure as the loop.
-- **REQ-002-07** WHEN the owner runs `nyitl watch --close` after a passing manual receipt, THE SYSTEM SHALL close the spec exactly as a passing iteration does, taking it to `built` and never to `done`.
+- **REQ-002-07** WHEN the owner runs `nyitl watch --close` on the tree of the last passing manual receipt, THE SYSTEM SHALL close the spec exactly as a passing iteration does, taking it to `built` and never to `done`.
 - **REQ-002-08** WHEN the watcher stops, THE SYSTEM SHALL clear `watcherPid`, set `mode: autonomous` and release the lock, so that `nyitl resume` or `nyitl run` can continue.
+- **REQ-002-09** THE SYSTEM SHALL make the side-effect check compare the tree after the verify commands and the custom gates with the tree the human left, restoring only the changes those commands made.
+- **REQ-002-10** IF the tree differs from the tree of the last passing manual receipt at `nyitl watch --close`, THEN THE SYSTEM SHALL refuse to close and say that the gates must pass on the current tree.
 
 ## Human verification
 

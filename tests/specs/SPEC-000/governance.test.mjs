@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFile, mkdtemp, rm, realpath, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { loadSpecIndex, loadGoal, validateGraph } from '../../../packages/core/src/spec-index.mjs';
 import { loadConfig } from '../../../packages/core/src/config.mjs';
 import { parseSpec } from '../../../packages/core/src/spec-parser.mjs';
-import { selectSuites } from '../../../scripts/run-tests.mjs';
+import { selectSuites, isEntryPoint } from '../../../scripts/run-tests.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 
@@ -133,4 +134,20 @@ test('selectSuites includes SPEC-000 and built or done specs only', () => {
   const dirs = ['tests/specs/SPEC-000', 'tests/specs/SPEC-001', 'tests/specs/SPEC-002', 'tests/specs/SPEC-003', 'tests/specs/SPEC-004'];
   // SPEC-005 is done but has no suite directory, so it is left out.
   assert.deepEqual(selectSuites(specs, dirs), ['tests/specs/SPEC-000', 'tests/specs/SPEC-001', 'tests/specs/SPEC-002']);
+});
+
+test('the test runner recognises itself when started through a symbolic link', async () => {
+  const script = fileURLToPath(new URL('../../../scripts/run-tests.mjs', import.meta.url));
+  const moduleUrl = new URL('../../../scripts/run-tests.mjs', import.meta.url).href;
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-link-')));
+  try {
+    const link = join(dir, 'run-tests.mjs');
+    await symlink(script, link);
+    assert.equal(isEntryPoint(link, moduleUrl), true, 'a symlinked path to the script still runs the suite');
+    assert.equal(isEntryPoint(script, moduleUrl), true);
+    assert.equal(isEntryPoint(join(dir, 'missing.mjs'), moduleUrl), false);
+    assert.equal(isEntryPoint(undefined, moduleUrl), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

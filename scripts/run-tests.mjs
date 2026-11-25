@@ -3,6 +3,7 @@
 // Node 22 does not recurse into a directory given to --test, so each suite is a glob.
 import { spawnSync } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { loadSpecIndex } from '../packages/core/src/spec-index.mjs';
 
@@ -28,7 +29,24 @@ export function selectSuites(index, existingDirs) {
   return suites;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+/**
+ * True when `argv1` (the script path node was started with) is this module.
+ * Both sides are canonicalized: through a symlinked checkout (macOS /tmp is
+ * one) argv[1] keeps the link while import.meta.url is already resolved, and
+ * a plain comparison would make `npm test` exit 0 without running anything.
+ * @param {string|undefined} argv1
+ * @param {string} moduleUrl
+ */
+export function isEntryPoint(argv1, moduleUrl) {
+  if (!argv1) return false;
+  try {
+    return realpathSync(argv1) === realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint(process.argv[1], import.meta.url)) {
   const root = fileURLToPath(new URL('..', import.meta.url));
   const entries = await readdir(new URL('../tests/specs/', import.meta.url), { withFileTypes: true });
   const dirs = entries.filter((e) => e.isDirectory()).map((e) => `tests/specs/${e.name}`);

@@ -619,7 +619,7 @@ Manual watcher takeover belongs to SPEC-002, which will use `mode` and `watcherP
 - SPEC-005 depends on SPEC-004;
 - SPEC-006 depends on SPEC-003 and SPEC-017 (which builds on SPEC-016).
 
-**Amended by the owner on 2026-11-25.** The goal also holds the plugin system (SPEC-007…011, `2026-11-24-plugin-extension-system-design.md`), the intake bundles, client approval and planner (SPEC-012…015, `2026-11-25-intake-approval-planner-design.md`) and persona generation (SPEC-016…017, `2026-11-25-agentic-personas-plugin-design.md`). SPEC-006 moves into the `nyitl:personas` plugin package, and so depends on SPEC-017, which covers SPEC-016 (personas design, amendment 8).
+**Amended by the owner on 2026-11-25.** The goal also holds the plugin system (SPEC-007…010, `2026-11-24-plugin-extension-system-design.md`), the plugin commands and run guards, read-only adapters, intake bundles, client approval and planner (SPEC-011…015, `2026-11-25-intake-approval-planner-design.md`) and persona generation (SPEC-016…017, `2026-11-25-agentic-personas-plugin-design.md`). SPEC-006 moves into the `nyitl:personas` plugin package, and so depends on SPEC-017, which covers SPEC-016 (personas design, amendment 8).
 
 SPEC-000 is `kind: master`. GOAL.json is human-owned.
 
