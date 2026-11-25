@@ -26,13 +26,13 @@ const PLANNED = {
   'SPEC-005': { allow: ['packages/dashboard/**', 'tests/specs/SPEC-005/**'], dependsOn: ['SPEC-004'] },
   'SPEC-006': {
     allow: ['packages/plugin-personas/src/driver/**', 'packages/plugin-personas/src/index.mjs', 'tests/repro/**', 'tests/specs/SPEC-006/**'],
-    dependsOn: ['SPEC-003', 'SPEC-016'],
+    dependsOn: ['SPEC-003', 'SPEC-017'],
   },
 };
 
 const EXTENSIONS = {
   'SPEC-007': [], 'SPEC-008': ['SPEC-007'], 'SPEC-009': ['SPEC-008'], 'SPEC-010': ['SPEC-009'], 'SPEC-011': ['SPEC-010'],
-  'SPEC-012': [], 'SPEC-013': ['SPEC-011'], 'SPEC-014': ['SPEC-011'], 'SPEC-015': ['SPEC-012', 'SPEC-013', 'SPEC-014'],
+  'SPEC-012': ['SPEC-011'], 'SPEC-013': ['SPEC-011'], 'SPEC-014': ['SPEC-011', 'SPEC-013'], 'SPEC-015': ['SPEC-012', 'SPEC-013', 'SPEC-014'],
   'SPEC-016': ['SPEC-011'], 'SPEC-017': ['SPEC-016'],
 };
 

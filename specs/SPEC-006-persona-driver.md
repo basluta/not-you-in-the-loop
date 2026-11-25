@@ -3,7 +3,7 @@ id: SPEC-006
 title: Agentic persona driver
 kind: task
 status: draft
-depends_on: ["SPEC-003", "SPEC-016"]
+depends_on: ["SPEC-003", "SPEC-017"]
 context_files: []
 commit:
   type: feat

@@ -479,3 +479,58 @@ No test calls a real model. Tests use temporary git repos, and a fake planner th
 9. Text over `maxContextBytes` is an error. The only truncation is the spreadsheet row cap, with an explicit marker.
 10. `agy` declares no capability until a smoke test proves read-only runs and attachments.
 11. First-party plugins load through the `nyitl:` specifier.
+
+## 14. Amendments from the design review
+
+Gemini reviewed both designs and SPEC-011…017 on 2026-11-25 (15 high, 9 medium and 3 low findings). Every finding is applied below, except the `AGENTS.md` workspace map (L3), which is a governance file the owner updates once the plugin packages exist. This section overrides any earlier section it contradicts.
+
+1. **First-party plugins (H1, H11).** In `nyitl:<name>`, the name must match `^[a-z][a-z0-9-]*$`. It resolves to `packages/plugin-<name>/src/index.mjs` beside the core's own package, never through `node_modules`, so a builder that creates the package needs no `npm install`; `loadPlugins` takes a `firstPartyDir` option for tests. Every file under the resolved package's `src/` is fingerprinted in tamper snapshots: by absolute path outside the repository, through `tamper.watch` and the global deny inside it. No spec allows `package-lock.json`.
+2. **Plugin frontmatter (H2).** The spec parser drops unknown keys today. It now keeps unknown top-level frontmatter keys, verbatim, in `frontmatter.extensions` (`Record<string, unknown>`). Plugins validate their own sections; `intake` is read from `frontmatter.extensions.intake`.
+3. **The command context (H4, H5, M1).**
+   - `human.requireTty()` throws a `CommandRefusal` unless stdin and stdout are TTYs.
+   - `human.withRunLock(fn)` calls `fn(handle)`. Only the handle carries `commitPaths({ paths, message })` and `runReadOnly(...)`, so a command cannot commit, or run an adapter read-only, without holding the lock.
+   - `handle.runReadOnly({ adapter, adapterOptions, prompt, attachments, timeoutMs })` (SPEC-012) needs a clean tree. It snapshots `HEAD`, the branch, the in-progress git operations and the tamper fingerprints, and runs the adapter with `readOnly: true`. In a `finally` that also runs on abort and timeout, it restores every changed path and resets `HEAD` if it moved on the same branch, then rejects with a `ReadOnlyViolation` naming what changed. It also rejects on a non-zero exit, a timeout or an abort. It resolves with `{ resultText, usage }` only for a clean, successful run. Plugins never import restore or tamper helpers; the earlier wording of section 9 is withdrawn.
+   - `ctx.runtime` is a frozen snapshot of the plugin runtime (adapters, gates, compressors, converters, …), so a command sees what other plugins registered.
+   - `ctx.git`: `lsFiles(paths)` returns `Array<{ path, mode }>` (`git ls-files --stage -z`); `status(paths)` returns `Array<{ code, path }>` (`git status --porcelain=v1 -z -uall`, quotepath off); `authorIdent()` returns a string or `null`.
+   - Plugin commands honour `--config <path>` and `NYITL_NO_USER_CONFIG=1` exactly as `run` does.
+   - The SPEC-006 stub answers `nyitl persona` only when no plugin registers that command.
+4. **Startup order with run guards (H7, M1, M9).** `run` and `resume`:
+   1. check their status preconditions;
+   2. take the lock;
+   3. reconcile a crashed verdict, and on `resume` a crashed closure;
+   4. load the plugins;
+   5. call every guard, without stopping at the first block, on the reconciled set of `ready` goal specs this invocation can run: those whose dependencies are `built`, `done` or themselves in the set, narrowed to `--spec` when given.
+
+   On a block, the command prints every reason, calls `dispose()`, releases the lock and exits 1, without creating a branch, changing the goal status or starting an iteration. The writes of step 3 stand: they are crash recovery, not progress. `--dry-run` takes no lock and runs steps 4–5 the same way.
+5. **`nyitl plan` (H4, H6, H8, M3, M4).**
+   - It runs inside `withRunLock` and calls the planner only through `runReadOnly`.
+   - Order: the preconditions; the adapter must declare `readOnly`; conversion; then the adapter must declare every attachment media needed by the drawings, the PDFs and the converters' attachments that are not ignored; the run.
+   - There is no conversion cache. Converters write into a fresh `.nyitl/intake/<id>/run-<n>/` folder, removed when the command ends. A converter's attachment must be an existing regular file inside that folder.
+   - A converter's text result may carry `warnings: string[]` (such as the row-cap marker), which `plan` prints. `maxBytes` is a ceiling: a converter that would exceed it fails; it never truncates silently.
+   - Rendering: the frontmatter is written with `yaml.stringify`. `title` and each requirement must be a single line without control characters. No line of `notes` may start with `#` or contain `**Objective:**`, and `notes` are rendered as a blockquote. After rendering, the parsed spec must hold exactly the plan's requirements, one `## Human verification` section, and the objective `TODO(human)`.
+   - Validation also requires a non-empty `title` and `requirements`, and `sources` that are content files (not metadata, not ignored). The keys are exact: `goal` holds `title`; `commit` holds `type` and an optional `scope`; `scope` holds `allow`. A `scope.allow` glob is refused when it matches a protected file, or when its literal prefix (the segments before the first one holding `*` or `?`) and a protected directory are prefixes of one another. Protected means the global deny. The Scope gate still enforces the global deny at run time; this check is defence in depth.
+   - The frontmatter written also holds `kind: task`, `context_files: []`, and `depends_on` with the plan's keys mapped to the new IDs.
+   - Adapter options: `adapterOptions` apply to the plugin's `adapter`. With `--adapter`, the options are the builder's when it names the builder's adapter, and empty otherwise.
+   - `--replace-drafts` deletes the old drafts before numbering, so their IDs are reused. The goal file in use (`--goal` or the default) is rewritten when it lists only those drafts. `--goal` must be inside the repository. Records are named `plan-<n>`, with `n` counted from 1. An empty slug becomes `spec`.
+6. **Bundles (H8, H9, M5).**
+   - `<id>` and `intake.bundle` must match `^[a-z0-9][a-z0-9-]{0,62}$` wherever they are read. `intake.hash` must match `^sha256:[0-9a-f]{64}$`, and `intake` holds exactly those two keys.
+   - The root-level `bundle.yaml` and `approval.json` have the role `metadata`: they are never converted, sent, counted against `maxContextBytes` or accepted as `sources`. `bundle.yaml` is required.
+   - `ignore` holds exact bundle-relative paths of existing content files.
+   - A bundle is clean when `git status --porcelain=v1 -z -uall` reports nothing in its folder (no staged, modified, deleted or untracked file), when `git ls-files --stage` shows no mode `120000` (symbolic link) or `160000` (submodule), and when the folder itself is not a symbolic link.
+   - Manifest lines are sorted by their UTF-8 bytes (`Buffer.compare`).
+   - `approval.json` counts only when it parses, holds every field of 4.1 with the right type, and its `bundle` equals the id. Anything else is `invalid`, which blocks like `missing`.
+   - `plan` refuses a bundle with no content file.
+   - Plugin names are pinned: `nyitl:intake` and `nyitl:personas`. A `converters` entry that names an unknown converter, or one that does not handle that extension, is a ConfigError.
+7. **ZIP and OOXML (H10, M6).**
+   - Decompression is asynchronous (`zlib.inflateRaw`), with `maxOutputLength` set to what is left of the limit, so 64 MiB per entry and per archive hold whatever the headers claim. Only methods 0 and 8 are read. ZIP64 sentinels and the ZIP64 locator are rejected, and so are the encryption bits 0 and 6. Each entry's data offset comes from its local header. The abort signal is checked between entries and between sheets.
+   - XML: namespace prefixes are ignored (local names only); CDATA and comments are handled; a UTF-8 BOM is stripped.
+   - `.docx`: a paragraph's heading level comes from its `w:outlineLvl`, from its style's (read from `word/styles.xml`), or from a style named `heading N`. Any paragraph with `w:numPr` is a list item `- `. Table cells escape `|` and join their paragraphs with `<br>`. The opening note lists only the kinds of skipped content actually present.
+   - `.xlsx`: sheets are found through `xl/workbook.xml` and `xl/_rels/workbook.xml.rels`, and cells are placed by their `r` reference. Rich shared strings join their `t` runs and skip `rPh`. Cached formula strings (`t="str"`) are kept. Dates honour `date1904` and Excel's 1900 leap-year bug, and render as `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SS` when the serial has a time part. `maxSheetRows` counts the rows of the used range, the first included. The marker reads `… <n> more rows omitted (maxSheetRows)` and is also returned as a warning.
+8. **Adapters (M2).**
+   - `NYITL_READ_ONLY=1` is set only when `readOnly` is requested, and `NYITL_ATTACHMENTS` only when there are attachments.
+   - A read-only `claude` run also passes `--disallowedTools Edit Write Bash NotebookEdit`, so the user's own settings cannot allow those tools again. The opt-in smoke tests pin the exact flags.
+   - Attachment paths must be absolute.
+   - A plugin adapter without `capabilities` is treated as `{ readOnly: false, attachments: [] }`.
+   - `AdapterCapabilityError` is exported from `@nyitl/core`.
+   - SPEC-012 depends on SPEC-011, since it implements `runReadOnly` on the lock handle.
+9. **Spec dependencies (H3).** SPEC-014 depends on SPEC-011 and SPEC-013, and its verify command includes SPEC-013's suite. `intake show` prints each converted file's converter (SPEC-014).

@@ -1206,7 +1206,7 @@ tests/repro/.gitkeep
   | 003 | `packages/core/src/gates/db.mjs`, `packages/core/src/db/**`, `tests/specs/SPEC-003/**` | `[]` |
   | 004 | `packages/server/**`, `packages/cli/src/commands/ui.mjs`, `tests/specs/SPEC-004/**` | `[]` |
   | 005 | `packages/dashboard/**`, `tests/specs/SPEC-005/**` | `[SPEC-004]` |
-  | 006 | `packages/plugin-personas/src/driver/**`, `packages/plugin-personas/src/index.mjs`, `tests/repro/**`, `tests/specs/SPEC-006/**` | `[SPEC-003, SPEC-016]` |
+  | 006 | `packages/plugin-personas/src/driver/**`, `packages/plugin-personas/src/index.mjs`, `tests/repro/**`, `tests/specs/SPEC-006/**` | `[SPEC-003, SPEC-017]` |
 
   Amended by the owner on 2026-11-25: SPEC-006 lives in the `nyitl:personas` plugin package (design §5.10), and the goal also lists the draft specs SPEC-007…017, which the governance test checks as drafts with their designed dependencies.
 

@@ -286,7 +286,7 @@ Plugin options: `{ dir }` only. Unknown options are a ConfigError.
 
 ## 6. Relation to SPEC-006 and to the bootstrap plan
 
-- Task 21 of the bootstrap plan gave SPEC-006 the scope `packages/core/src/persona/**` and `packages/cli/src/commands/persona.mjs`. With personas as a plugin, and Playwright kept out of the core, SPEC-006's scope becomes the driver modules of `packages/plugin-personas`, and it depends on SPEC-016 as well as SPEC-003. The owner approved this on 2026-11-25, and Task 21 is amended accordingly.
+- Task 21 of the bootstrap plan gave SPEC-006 the scope `packages/core/src/persona/**` and `packages/cli/src/commands/persona.mjs`. With personas as a plugin, and Playwright kept out of the core, SPEC-006's scope becomes the driver modules of `packages/plugin-personas`, and it depends on SPEC-017 (which covers SPEC-016, amendment 8) as well as SPEC-003. The owner approved the move on 2026-11-25, and Task 21 is amended accordingly.
 - The driver reads personas from `sessions/` (and any hand-written ones), together with the scenarios. It never writes `space.yaml`, session files or expected outcomes, and it never records a verdict.
 
 ## 7. Package layout
@@ -330,3 +330,38 @@ packages/plugin-personas/
 8. A replay at τ = 0 reuses the anchors' persona IDs.
 9. The role texts bind to a dimension named `role`.
 10. SPEC-006 moves into the plugin (approved by the owner on 2026-11-25).
+
+## 12. Amendments from the design review
+
+Gemini reviewed both designs and SPEC-011…017 on 2026-11-25. Every finding about this design is applied below. This section overrides any earlier section it contradicts; the command-context and startup amendments are in the intake design, section 14.
+
+1. **Floating point (H12).** `EPS = 1e-12` is used for band membership (`|d − τ| ≤ band + EPS`), for ties (`|a − b| ≤ EPS`) and in the P7 checks. The Jaccard distance is computed as `(|A ∪ B| − |A ∩ B|) / |A ∪ B|`. At widening step k the band is `min(1, round((band + 0.05·k) · 1e6) / 1e6)`. A number's bin is `min(bins − 1, floor((x − min) · bins / (max − min)))`.
+2. **Mutation (H13).** Every dimension, sets included, is redrawn with probability τ. A redraw draws from the prior while excluding the anchor's value (for a set, the anchor's exact set), by rejection, up to 1000 attempts. The fallback that redraws one dimension when none was redrawn follows the same rule. A candidate that breaks a constraint is generated again by the same procedure, up to 1000 times, and then dropped; first-session draws follow the same rule.
+3. **Reachable temperatures (H13).** τ is a target Gower distance. How far a persona can get from its anchor depends on where the anchor sits: one in the middle of the ordinal and numeric ranges cannot be far from everything. Widening near τ = 1 is therefore expected and recorded, and P4 holds for temperatures in the reachable range.
+4. **Validation (H13, H15, M7, M8).**
+   - A numeric dimension needs `min + step ≤ max`. Values are unique and non-empty. A set must allow at least two different subsets.
+   - Dimension names and `fixed` keys may not be `id` or `session`.
+   - Constraints use only categorical and ordinal dimensions in their `if` and `then` lists, plus `exclude` and `require` on sets. Every value they name must exist, `if` must not be empty, and `exclude` and `require` may not overlap.
+   - Defaults and ranges: `count` 4 (1–50), `pool` 256 (1–10000), `band` 0.1 (0–1), `fixed` `{}`, `constraints` `[]`.
+   - The `persona init` template keeps the `role` dimension, its constraint and `roles` together as one commented example, so a fresh template validates.
+5. **Determinism (H14).**
+   - `sfc32` follows the PractRand/bryc variant. The state words a, b, c and d are the first 16 bytes of the SHA-256, read as big-endian uint32. Each step computes `t = (a + b | 0) + d | 0; d = d + 1 | 0; a = b ^ b >>> 9; b = c + (c << 3) | 0; c = c << 21 | c >>> 11; c = c + t | 0` and returns `(t >>> 0) / 4294967296`.
+   - A weighted draw takes one uniform u and picks the first value whose cumulative weight exceeds `u · total`. The numeric grid is `min + k·step` for k from 0 to `floor((max − min) / step)`.
+   - A set draw takes a size `min + floor(u · (max − min + 1))`, then runs a partial Fisher–Yates shuffle over the catalogue. Sets are always stored sorted in catalogue order.
+   - The plugin exports `sfc32`, `personaDistance`, `pairCoverage`, `firstSession` and `nextSession`; the last two return `{ session, candidates }`. The locked tests can then check P5, P7 and P10 directly.
+6. **Records (M7).**
+   - In S-001, `anchor`, `distance` and `bandUsed` are `null`. `novelty` is `null` for the first pick, and for each later pick it is the minimum distance to the earlier picks.
+   - `session.json` holds raw floats; persona files show two decimals. S-001's origin line reads `Session S-001 · first session · novelty <n> · <k> new trait pairs`.
+   - A replay lists each anchor once, with distance 0, novelty 0, `newPairs` 0 and `bandUsed` `null`. At τ = 0, duplicate `--from` IDs and `--count` are errors. P8 applies only to newly generated personas.
+   - `## Executable behaviours` renders every set dimension, under a heading named after it. Without a `role` dimension, the title is `# P-NNN`.
+7. **Space edits and coverage (M8).**
+   - Distance, coverage and equality project personas onto the current space. Dimensions removed from it are ignored. Values no longer in it keep the distance rules of 5.1 and are left out of coverage.
+   - Pairs include two items of the same set.
+   - `newPairs` is recomputed after every pick, so it can break ties among later picks.
+   - With fewer than two features the total is 0, and coverage prints as `0/0`.
+8. **History and safety (M8, M9).**
+   - Sessions sort by number. Folders whose names start with `.tmp-` are ignored, and a corrupt `session.json` is an error naming the file.
+   - `persona init` and `persona next` run inside `withRunLock`, and `dir` must be inside the repository.
+   - SPEC-006 depends on SPEC-017, which covers SPEC-016, and on SPEC-003.
+9. **Proof wording (L1).** In 5.3, "within OPT/2" reads "strictly closer than OPT/2".
+10. **Input checks (L3).** `--count` must be a positive integer, and `--temperature` must parse as a number from 0 to 1.
