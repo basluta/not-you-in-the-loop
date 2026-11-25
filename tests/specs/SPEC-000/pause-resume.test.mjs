@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFile, readFile, mkdtemp, rm, realpath, mkdir } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -77,6 +77,24 @@ test('control.json before an iteration pauses without checkpoint or receipt (exi
   }
 });
 
+test('control.json between two iterations of a spec pauses before the next one', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'no' }], [{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    const control = store(p).paths.control;
+    const r = await runGoal({ cwd: p.dir, log: (l) => { if (/iteration 1: fail/.test(l)) writeFileSync(control, JSON.stringify({ command: 'pause', at: 'test' })); } });
+    assert.equal(r.exitCode, 3, r.message);
+    const s = await readState(p);
+    assert.equal(s.status, 'paused');
+    assert.equal(s.currentSpec, 'SPEC-001');
+    assert.equal(s.specs['SPEC-001'].iterations, 1);
+    assert.match(await p.git('log', '-1', '--format=%s'), /^chore\(nyitl\): checkpoint SPEC-001 iter 1 fail/);
+    assert.equal(await p.git('show', 'HEAD:src/value.txt'), 'no', 'iteration 2 never ran');
+    assert.equal(existsSync(control), false);
+  } finally {
+    await p.cleanup();
+  }
+});
+
 test('in-flight pause aborts the builder, restores out-of-scope work, checkpoints wip and leaves last-receipt untouched', async () => {
   const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'no' }], [{ write: 'src/value.txt', content: 'half' }, { write: 'docs/out.txt', content: 'x' }, { sleepMs: 10000 }]] } });
   /** @type {NodeJS.Timeout|undefined} */
@@ -90,6 +108,8 @@ test('in-flight pause aborts the builder, restores out-of-scope work, checkpoint
     assert.equal(r.exitCode, 3, r.message);
     assert.equal(await p.exists('docs/out.txt'), false);
     assert.equal(await p.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 2 wip [paused]');
+    assert.equal(await p.git('show', 'HEAD:src/value.txt'), 'half', 'in-scope work is kept in the wip checkpoint');
+    assert.equal(JSON.parse(await readFile(join(store(p).paths.receipts('SPEC-001'), '0002.json'), 'utf8')).verdict, 'paused');
     assert.equal(JSON.parse(await readFile(store(p).paths.lastReceipt, 'utf8')).iteration, 1);
     assert.equal((await readState(p)).status, 'paused');
     assert.equal(existsSync(join(p.dir, '.nyitl', 'run.lock')), false);
@@ -101,14 +121,20 @@ test('in-flight pause aborts the builder, restores out-of-scope work, checkpoint
 
 test('a second request during a critical section is deferred', async () => {
   const pause = createPauseController();
-  let abortedInside = true;
+  let aborts = 0;
+  pause.signal.addEventListener('abort', () => aborts++);
+  /** @type {boolean[]} */
+  const seen = [];
   await pause.critical(async () => {
     pause.request();
-    pause.request();
-    abortedInside = pause.signal.aborted;
+    await pause.critical(async () => {
+      pause.request();
+    });
+    seen.push(pause.signal.aborted);
   });
-  assert.equal(abortedInside, false);
+  assert.deepEqual(seen, [false], 'the abort waits for the outermost critical section');
   assert.equal(pause.signal.aborted, true);
+  assert.equal(aborts, 1);
 });
 
 test('pause without a live runner exits 1 and writes nothing', async () => {
@@ -120,6 +146,32 @@ test('pause without a live runner exits 1 and writes nothing', async () => {
     await deadLock(p);
     const stale = await pauseGoal({ cwd: p.dir });
     assert.equal(stale.exitCode, 1);
+    assert.equal(existsSync(join(p.dir, '.nyitl', 'control.json')), false);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+/** Signalling pid 1 fails with EPERM only for a non-root user who does not own it. */
+async function pid1IsForeign() {
+  if (typeof process.getuid !== 'function' || process.getuid() === 0) return false;
+  if (process.platform === 'darwin') return true;
+  try {
+    const status = await readFile('/proc/1/status', 'utf8');
+    return Number(/^Uid:\s+(\d+)/m.exec(status)?.[1]) !== process.getuid();
+  } catch {
+    return false;
+  }
+}
+
+test('pause removes control.json when the runner cannot be signalled', { skip: !(await pid1IsForeign()) && 'pid 1 could be signalled here' }, async () => {
+  const p = await project({ scenario: { iterations: [[]] } });
+  try {
+    await mkdir(join(p.dir, '.nyitl'), { recursive: true });
+    await writeFile(join(p.dir, '.nyitl', 'run.lock'), JSON.stringify({ pid: 1, startedAt: 'foreign' }));
+    const r = await pauseGoal({ cwd: p.dir });
+    assert.equal(r.exitCode, 1);
+    assert.match(r.message, /cannot signal/);
     assert.equal(existsSync(join(p.dir, '.nyitl', 'control.json')), false);
   } finally {
     await p.cleanup();
@@ -164,6 +216,8 @@ test('resume after pause commits human edits as a manual checkpoint without rest
     assert.equal(r.exitCode, 2, r.message);
     const s = await readState(p);
     assert.equal(s.breakerReason, 'stall', 'stallCount went on from 2 to 3');
+    assert.equal(s.specs['SPEC-001'].iterations, 2, 'the stall tripped on the first resumed iteration');
+    assert.equal(s.specs['SPEC-001'].stallCount, 3);
     const subjects = (await p.git('log', '--format=%s', '-3')).split('\n');
     assert.ok(subjects.includes('chore(nyitl): manual changes during pause SPEC-001'), subjects.join('|'));
     const manual = (await p.git('log', '--format=%H', '--grep=manual changes during pause')).split('\n')[0];
@@ -193,21 +247,136 @@ test('resume warns when human commits sit on top of checkpoints', async () => {
   }
 });
 
-test('the first prompt after a pause lists the files changed manually', async () => {
+test('only the first prompt after a pause lists the files changed manually, committed and merged ones included', async () => {
   const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
-  const promptFile = join(probeDir, 'prompt.md');
-  const p = await project({ scenario: { iterations: [[{ savePrompt: promptFile }, { write: 'src/value.txt', content: 'ok' }]] } });
+  const first = join(probeDir, 'first.md');
+  const second = join(probeDir, 'second.md');
+  const p = await project({ scenario: { iterations: [[{ savePrompt: first }, { write: 'src/value.txt', content: 'still no' }], [{ savePrompt: second }, { write: 'src/value.txt', content: 'ok' }]] } });
   try {
-    await stateFor(p, 'paused', { iterations: 1 });
+    const base = /** @type {string} */ (await headSha(p.dir));
+    await p.write('src/value.txt', 'no');
+    await checkpointCommit(p.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [test]', trailers: { 'Nyitl-Spec': 'SPEC-001', 'Nyitl-Iteration': '1', 'Nyitl-Checkpoint': 'agent' } });
+    await stateFor(p, 'paused', { iterations: 1, baseSha: base });
+    await p.git('switch', '-q', '-c', 'side');
+    await p.write('src/side.txt', 'side\n');
+    await p.git('add', '-A');
+    await p.git('commit', '-qm', 'feat: side work');
+    await p.git('switch', '-q', 'main');
+    await p.git('merge', '-q', '--no-ff', '--no-commit', 'side');
+    await p.write('src/merge-only.txt', 'resolved in the merge\n');
+    await p.git('add', '-A');
+    await p.git('commit', '-qm', 'merge side');
     await p.write('src/manual.txt', 'by hand\n');
     const r = await resume(p);
     assert.equal(r.exitCode, 4, r.message);
-    const prompt = await readFile(promptFile, 'utf8');
+    const prompt = await readFile(first, 'utf8');
     assert.ok(prompt.includes('# Manual changes'));
-    assert.ok(prompt.includes('src/manual.txt'));
+    const section = prompt.split('# Manual changes')[1].split('\n# ')[0];
+    for (const f of ['src/manual.txt', 'src/side.txt', 'src/merge-only.txt']) assert.ok(section.includes(f), f);
+    assert.ok(!section.includes('src/value.txt'), 'agent checkpoints are not manual changes');
+    assert.ok(!(await readFile(second, 'utf8')).includes('# Manual changes'), 'the second resumed iteration has none');
   } finally {
     await p.cleanup();
     await rm(probeDir, { recursive: true, force: true });
+  }
+});
+
+test('resume after a failure or a tamper breaker passes human commits as manual changes', async () => {
+  for (const [status, extra, o] of /** @type {const} */ ([['failed', {}, {}], ['breaker', { breakerReason: 'tamper' }, { ackTamper: true }]])) {
+    const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
+    const promptFile = join(probeDir, 'prompt.md');
+    const p = await project({ scenario: { iterations: [[{ savePrompt: promptFile }, { write: 'src/value.txt', content: 'ok' }]] } });
+    try {
+      const base = /** @type {string} */ (await headSha(p.dir));
+      await p.write('src/value.txt', 'no');
+      await checkpointCommit(p.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [test]', trailers: { 'Nyitl-Spec': 'SPEC-001', 'Nyitl-Iteration': '1', 'Nyitl-Checkpoint': 'agent' } });
+      await stateFor(p, status, { iterations: 1, baseSha: base }, extra);
+      await p.write('src/fix.txt', 'a human fix\n');
+      await p.git('add', '-A');
+      await p.git('commit', '-qm', 'fix: a human fix');
+      const lines = /** @type {string[]} */ ([]);
+      const r = await resume(p, o, lines);
+      assert.equal(r.exitCode, 4, `${status}: ${r.message}`);
+      const prompt = await readFile(promptFile, 'utf8');
+      assert.ok(prompt.includes('# Manual changes') && prompt.includes('src/fix.txt'), status);
+      assert.ok(lines.some((l) => /human commits/.test(l)), `${status}: ${lines.join('\n')}`);
+    } finally {
+      await p.cleanup();
+      await rm(probeDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('resume between specs wraps human edits into a manual checkpoint and starts the next spec', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    await stateFor(p, 'paused', { baseSha: null }, { currentSpec: null });
+    await p.write('README.md', 'a human edit between specs\n');
+    const r = await resume(p);
+    assert.equal(r.exitCode, 4, r.message);
+    const manual = (await p.git('log', '--format=%H', '--grep=manual changes during pause')).split('\n')[0];
+    assert.ok(manual, 'a manual checkpoint exists');
+    assert.equal(await p.git('log', '-1', '--format=%s', manual), 'chore(nyitl): manual changes during pause');
+    assert.deepEqual({ ...(await commitTrailers(p.dir, manual)) }, { 'Nyitl-Checkpoint': ['manual'] });
+    assert.equal(await p.git('show', 'HEAD:README.md'), 'a human edit between specs', 'the human edit is never restored');
+    assert.equal(await p.git('rev-parse', 'HEAD^'), manual, 'the spec starts after the manual checkpoint');
+  } finally {
+    await p.cleanup();
+  }
+  const clean = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    await stateFor(clean, 'paused', { baseSha: null }, { currentSpec: null });
+    const r = await resume(clean);
+    assert.equal(r.exitCode, 4, r.message);
+    assert.doesNotMatch(await clean.git('log', '--format=%s'), /manual changes/);
+  } finally {
+    await clean.cleanup();
+  }
+});
+
+test('resume checks the stored status again under the lock', async () => {
+  for (const [changed, expected] of /** @type {const} */ ([[{ status: 'awaiting-verification' }, /nyitl verify/], [{ goalId: 'GOAL-other' }, /changed/]])) {
+    const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+    try {
+      const head = /** @type {string} */ (await headSha(p.dir));
+      await stateFor(p, 'paused', {}, { verifying: { spec: 'SPEC-001', round: 1, verdict: 'pass', note: 'n', by: 'h', reopened: [], preVerifyHead: head } });
+      /** @type {import('../../../packages/core/src/startup.mjs').ReconcileVerifying} */
+      const reconcileVerifying = async ({ store: st, state }) => {
+        Object.assign(state, { verifying: null }, changed);
+        await st.writeState(state);
+        return 'replayed';
+      };
+      const r = await resume(p, { deps: { reconcileVerifying } });
+      assert.equal(r.exitCode, 1, r.message);
+      assert.match(r.message, expected);
+      assert.equal(await headSha(p.dir), head);
+      assert.deepEqual({ status: (await readState(p)).status }, { status: changed.status ?? 'paused' });
+    } finally {
+      await p.cleanup();
+    }
+  }
+});
+
+test('resume validates CLI budgets before touching git or the state', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    await stateFor(p, 'paused', { iterations: 1 });
+    await p.write('src/manual.txt', 'by hand\n');
+    const head = await headSha(p.dir);
+    const bad = await resume(p, { maxIterations: 0 });
+    assert.equal(bad.exitCode, 1);
+    assert.match(bad.message, /--max-iterations/);
+    assert.equal(await headSha(p.dir), head, 'no manual checkpoint before validation');
+    assert.match(await p.git('status', '--porcelain', '--untracked-files=all'), /src\/manual\.txt/);
+    await stateFor(p, 'paused', { baseSha: null }, { currentSpec: null });
+    const between = await resume(p, { maxIterations: 1.5 });
+    assert.equal(between.exitCode, 1);
+    const s = await readState(p);
+    assert.equal(s.status, 'paused');
+    assert.equal(s.runOptions.maxIterations, null);
+    assert.equal(await headSha(p.dir), head);
+  } finally {
+    await p.cleanup();
   }
 });
 
@@ -219,7 +388,7 @@ test('the first prompt after a pause lists the files changed manually', async ()
  */
 async function crashDuringIteration(p, agent) {
   await deadLock(p);
-  const s = await stateFor(p, 'running', { iterations: 1 });
+  const s = await stateFor(p, 'running', { iterations: 1 }, { totals: { iterations: 1, tokens: 0, costUsd: 0 } });
   const config = await loadConfig(p.dir);
   const snapshot = await takeSnapshot({ repo: p.dir, store: store(p), config, spec: 'SPEC-001', iteration: 2 });
   await store(p).writeActiveIteration(snapshot);
@@ -242,9 +411,78 @@ test('resume after a crash treats a dirty tree as agent work using active-iterat
     const log = await p.git('log', '--format=%s', `${snapshot.preIterHead}..HEAD`);
     assert.doesNotMatch(log, /feat: agent commit/);
     assert.equal(await p.exists('docs/out.txt'), false);
-    const crash = (await p.git('log', '--all', '--format=%s', '--grep=wip \\[crash\\]')).split('\n')[0];
-    assert.equal(crash, 'chore(nyitl): checkpoint SPEC-001 iter 2 wip [crash]');
-    assert.equal((await readState(p)).specs['SPEC-001'].iterations >= 3, true);
+    const crash = await p.git('rev-parse', 'refs/nyitl/checkpoints/SPEC-001/iter-2');
+    assert.equal(await p.git('log', '-1', '--format=%s', crash), 'chore(nyitl): checkpoint SPEC-001 iter 2 wip [crash]');
+    assert.deepEqual({ ...(await commitTrailers(p.dir, crash)) }, { 'Nyitl-Spec': ['SPEC-001'], 'Nyitl-Iteration': ['2'], 'Nyitl-Checkpoint': ['agent'] });
+    assert.equal(await p.git('show', `${crash}:src/agent.txt`), 'agent', 'in-scope agent work survives');
+    const s = await readState(p);
+    assert.equal(s.specs['SPEC-001'].iterations, 3);
+    assert.equal(s.totals.iterations, 3, 'the recovered iteration is counted in the goal totals too');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a crash before the snapshot checkpoints a dirty tree as the next iteration', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    await deadLock(p);
+    const base = /** @type {string} */ (await headSha(p.dir));
+    await p.write('src/value.txt', 'no');
+    const iter1 = /** @type {string} */ (await checkpointCommit(p.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [test]', trailers: { 'Nyitl-Spec': 'SPEC-001', 'Nyitl-Iteration': '1', 'Nyitl-Checkpoint': 'agent' } }));
+    await p.git('update-ref', 'refs/nyitl/checkpoints/SPEC-001/iter-1', iter1);
+    await stateFor(p, 'running', { iterations: 1, baseSha: base }, { totals: { iterations: 1, tokens: 0, costUsd: 0 } });
+    await p.write('src/left.txt', 'left behind\n');
+    const r = await resume(p);
+    assert.equal(r.exitCode, 4, r.message);
+    assert.equal(await p.git('rev-parse', 'refs/nyitl/checkpoints/SPEC-001/iter-1'), iter1, 'a finished iteration keeps its ref');
+    const crash = await p.git('rev-parse', 'refs/nyitl/checkpoints/SPEC-001/iter-2');
+    assert.equal(await p.git('log', '-1', '--format=%s', crash), 'chore(nyitl): checkpoint SPEC-001 iter 2 wip [crash]');
+    const s = await readState(p);
+    assert.equal(s.specs['SPEC-001'].iterations, 3);
+    assert.equal(s.totals.iterations, 3);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a tamper found during crash recovery stops with exit 2 and drops the stale snapshot', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    await crashDuringIteration(p, async (q) => {
+      await q.git('config', 'nyitl.probe', 'tampered');
+    });
+    const r = await resume(p, { maxIterations: 5 });
+    assert.equal(r.exitCode, 2, r.message);
+    assert.match(r.message, /git-config/);
+    const s = await readState(p);
+    assert.equal(s.status, 'breaker');
+    assert.equal(s.breakerReason, 'tamper');
+    assert.equal(s.runOptions.maxIterations, null, 'CLI overrides wait until the run goes on');
+    assert.equal(existsSync(store(p).paths.activeIteration), false);
+    const acked = await resume(p, { ackTamper: true });
+    assert.equal(acked.exitCode, 4, acked.message);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('crash recovery validates CLI budgets before recovering anything', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    await crashDuringIteration(p, async (q) => {
+      await q.write('src/agent.txt', 'agent\n');
+    });
+    const head = await headSha(p.dir);
+    const r = await resume(p, { maxUsd: -1 });
+    assert.equal(r.exitCode, 1);
+    assert.match(r.message, /--max-usd/);
+    assert.equal(existsSync(store(p).paths.activeIteration), true, 'the snapshot is still there for the next resume');
+    assert.equal(await headSha(p.dir), head);
+    assert.doesNotMatch(await p.git('log', '--all', '--format=%s'), /wip \[crash\]/);
+    const s = await readState(p);
+    assert.equal(s.status, 'running');
+    assert.equal(s.specs['SPEC-001'].iterations, 1);
   } finally {
     await p.cleanup();
   }
@@ -271,9 +509,12 @@ test('crash recovery does not trip the breaker on its own lock takeover', async 
   const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
   try {
     await crashDuringIteration(p, async () => {});
-    const r = await resume(p);
+    const r = await resume(p, { maxIterations: 5, maxUsd: 9 });
     assert.equal(r.exitCode, 4, r.message);
-    assert.equal((await readState(p)).breakerReason, null);
+    const s = await readState(p);
+    assert.equal(s.breakerReason, null);
+    assert.equal(s.runOptions.maxIterations, 5, 'CLI overrides do not upset the tamper check of state.json');
+    assert.equal(s.runOptions.maxUsd, 9);
   } finally {
     await p.cleanup();
   }
@@ -369,6 +610,20 @@ test('other breakers reset stallCount, re-read budgets and keep the human spec e
     assert.equal((await readState(q)).specs['SPEC-001'].stallCount, 0);
   } finally {
     await q.cleanup();
+  }
+});
+
+test('resuming a stall or tamper breaker resets stallCount', async () => {
+  for (const [reason, o] of /** @type {const} */ ([['stall', {}], ['tamper', { ackTamper: true }]])) {
+    const p = await project({ budget: { stall_limit: 2 }, scenario: { iterations: [[], [{ write: 'src/value.txt', content: 'ok' }]] } });
+    try {
+      await stateFor(p, 'breaker', { iterations: 1, stallCount: 2 }, { breakerReason: reason });
+      const r = await resume(p, o);
+      assert.equal(r.exitCode, 4, `${reason}: ${r.message}`);
+      assert.equal((await readState(p)).specs['SPEC-001'].iterations, 3, 'one stalled iteration did not trip a limit of 2');
+    } finally {
+      await p.cleanup();
+    }
   }
 });
 

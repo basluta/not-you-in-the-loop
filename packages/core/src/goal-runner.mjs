@@ -552,6 +552,8 @@ export async function pauseGoal({ cwd }) {
   try {
     process.kill(lock.pid, 'SIGINT');
   } catch (e) {
+    // A pause that was not delivered must not wait for the next run.
+    await store.deleteControl().catch(() => {});
     return refuse(`cannot signal the runner (pid ${lock.pid}): ${e instanceof Error ? e.message : String(e)}`);
   }
   return { exitCode: 0, message: `pause requested: the runner (pid ${lock.pid}) stops safely and exits with code 3` };
@@ -585,7 +587,8 @@ async function manualChangesOf(repo, baseSha) {
         break;
       }
       sawHuman = true;
-      const files = await git(repo, ['diff-tree', '--no-commit-id', '-r', '-z', '--name-only', sha]);
+      // A merge lists what it brought into the first parent, its own resolutions included.
+      const files = await git(repo, ['diff-tree', '--no-commit-id', '-r', '--diff-merges=first-parent', '-z', '--name-only', sha]);
       for (const f of files.stdout.split('\0').filter(Boolean)) paths.add(f);
     }
   }
@@ -594,14 +597,15 @@ async function manualChangesOf(repo, baseSha) {
 
 /**
  * Commits the human's pending work as a `manual` checkpoint, with no Scope
- * gate and no restore: human work is never reverted.
+ * gate and no restore: human work is never reverted. Between specs it
+ * belongs to no spec.
  * @param {string} repo
- * @param {string} specId
+ * @param {string|null} specId
  */
 async function manualCheckpoint(repo, specId) {
   return checkpointCommit(repo, {
-    message: `chore(nyitl): manual changes during pause ${specId}`,
-    trailers: { 'Nyitl-Spec': specId, 'Nyitl-Checkpoint': 'manual' },
+    message: specId ? `chore(nyitl): manual changes during pause ${specId}` : 'chore(nyitl): manual changes during pause',
+    trailers: specId ? { 'Nyitl-Spec': specId, 'Nyitl-Checkpoint': 'manual' } : { 'Nyitl-Checkpoint': 'manual' },
   });
 }
 
@@ -620,18 +624,26 @@ async function recoverCrash({ repo, store, config, goalPath, state, index, log }
   const specId = state.currentSpec;
   if (!specId) return { breakerReasons: [] };
   const spec = index.get(specId);
+  const specState = state.specs[specId];
+  /** Moves the spec's iteration counter up to n, and the goal's with it. @param {number} n */
+  const countUpTo = (n) => {
+    if (n <= specState.iterations) return;
+    state.totals.iterations += n - specState.iterations;
+    specState.iterations = n;
+  };
   const snapshot = await store.readActiveIteration();
   /** @type {import('./types.mjs').Violation[]} */
   let extra = [];
-  let iteration = state.specs[specId]?.iterations ?? 0;
   if (snapshot) {
     const tamper = await checkTamper({ repo, store, config, snapshot, ignoreLock: true });
     if (tamper.breaker) return { breakerReasons: tamper.reasons };
     extra = tamper.violations;
-    iteration = Math.max(iteration, snapshot.iteration);
-    state.specs[specId].iterations = iteration;
+    countUpTo(snapshot.iteration);
   }
   if (spec && (!(await isClean(repo)) || extra.length)) {
+    // Leftovers with no snapshot become a new iteration: a finished one keeps its ref.
+    if (!snapshot) countUpTo(specState.iterations + 1);
+    const iteration = specState.iterations;
     const diff = await tempIndexDiff(repo, store.paths.tmp);
     const scope = await runScopeGate({ repo, store, spec, config, goalPath, changedFiles: diff.files, extraViolations: extra });
     if (scope.violations.length) log(`crash recovery restored: ${scope.violations.map((v) => `${v.path ?? '(repository)'} [${v.rule}]`).join(', ')}`);
@@ -643,6 +655,20 @@ async function recoverCrash({ repo, store, config, goalPath, state, index, log }
   }
   await store.clearActiveIteration();
   return { breakerReasons: [] };
+}
+
+/**
+ * Why a stored goal cannot be resumed (design §5.9), or null.
+ * @param {State} st
+ * @returns {string|null}
+ */
+function notResumable(st) {
+  if (st.status === 'idle' || st.status === 'awaiting-verification' || st.status === 'done') {
+    const next = st.status === 'awaiting-verification' ? 'nyitl verify' : 'nyitl run';
+    return `nothing to resume: the goal ${st.goalId} is ${st.status}; use ${next}`;
+  }
+  if (!INTERRUPTED.includes(st.status)) return `nothing to resume: the goal ${st.goalId} has the unknown status ${st.status}`;
+  return null;
 }
 
 /**
@@ -659,10 +685,9 @@ export async function resumeGoal(opts) {
   const store = createStore(repo);
   const before = await store.readState();
   if (!before) return failure('nothing to resume: start a goal with nyitl run');
-  if (before.status === 'idle' || before.status === 'awaiting-verification' || before.status === 'done') {
-    const next = before.status === 'awaiting-verification' ? 'nyitl verify' : 'nyitl run';
-    return failure(`nothing to resume: the goal ${before.goalId} is ${before.status}; use ${next}`);
-  }
+  // Checked before the lock too, so a refusal writes nothing.
+  const refused = notResumable(before);
+  if (refused) return failure(refused);
 
   /** @type {Awaited<ReturnType<typeof loadProject>>} */
   let project;
@@ -683,6 +708,25 @@ export async function resumeGoal(opts) {
   try {
     const state = startup.state;
     if (!state) return failure('nothing to resume: start a goal with nyitl run');
+    // The verdict reconciliation, or a run that ended meanwhile, may have moved the state on.
+    if (state.goalId !== before.goalId || state.runOptions.goalPath !== before.runOptions.goalPath) {
+      return failure('the state changed while nyitl resume was starting: run it again');
+    }
+    const again = notResumable(state);
+    if (again) return failure(again);
+
+    // CLI budgets are checked in memory, before anything is committed or recovered.
+    /** @type {RunOptions} */
+    const runOptions = { ...state.runOptions, maxIterations: opts.maxIterations ?? state.runOptions.maxIterations, maxUsd: opts.maxUsd ?? state.runOptions.maxUsd };
+    try {
+      resolveGoalBudget({ cli: { maxUsd: runOptions.maxUsd }, goal, config });
+      for (const id of goal.specs) {
+        const spec = index.get(id);
+        if (spec) resolveSpecBudget({ cli: { maxIterations: runOptions.maxIterations }, spec, config });
+      }
+    } catch (e) {
+      return userError(e);
+    }
     await store.deleteControl();
     if ((await currentBranch(repo)) !== state.branch) return failure(`the goal ${state.goalId} runs on ${state.branch}: switch to it first`);
     const active = state.currentSpec ? state.specs[state.currentSpec] : null;
@@ -693,40 +737,37 @@ export async function resumeGoal(opts) {
     /** @type {string[]} */
     let manualChanges = [];
     const specId = state.currentSpec;
-    if (state.status === 'paused' || (state.status === 'breaker' && state.breakerReason !== 'tamper')) {
-      const manual = await manualChangesOf(repo, active?.baseSha ?? null);
-      if (manual.humanCommitsOverCheckpoints) {
-        log('warning: human commits sit on top of earlier checkpoints; those checkpoints stay in history and their files are not re-checked by pre-commit at closure. Prefer leaving pause-time changes uncommitted: resume wraps them into one manual checkpoint.');
-      }
-      if (specId && !(await isClean(repo))) await manualCheckpoint(repo, specId);
-      manualChanges = manual.paths;
-      if (state.status === 'breaker' && active) active.stallCount = 0;
-    } else if (state.status === 'breaker') {
-      if (!opts.ackTamper) return failure('the run stopped on a tamper breaker: inspect the repository, then run nyitl resume --ack-tamper');
-      if (!(await isClean(repo))) return failure('the working tree must be clean to resume after a tamper breaker: revert or commit the leftovers first');
-      if (active) active.stallCount = 0;
-    } else if (state.status === 'failed') {
-      if (!(await isClean(repo))) return failure('the working tree must be clean to resume after a failure: commit or revert your changes first');
-    } else if (state.status === 'running') {
+    if (state.status === 'running') {
       const recovered = await recoverCrash({ repo, store, config, goalPath, state, index, log });
       if (recovered.breakerReasons.length) {
         state.breakerReason = 'tamper';
         state.status = 'breaker';
         await store.writeState(state);
+        // Stored as a breaker, the snapshot is spent: a later recovery would compare a newer state with it.
+        await store.clearActiveIteration();
         return { exitCode: 2, message: `tamper detected while recovering from a crash: ${recovered.breakerReasons.join(', ')}; inspect the repository, then run nyitl resume --ack-tamper` };
       }
+    } else {
+      const tamper = state.status === 'breaker' && state.breakerReason === 'tamper';
+      if (tamper) {
+        if (!opts.ackTamper) return failure('the run stopped on a tamper breaker: inspect the repository, then run nyitl resume --ack-tamper');
+        if (!(await isClean(repo))) return failure('the working tree must be clean to resume after a tamper breaker: revert or commit the leftovers first');
+      } else if (state.status === 'failed') {
+        if (!(await isClean(repo))) return failure('the working tree must be clean to resume after a failure: commit or revert your changes first');
+      }
+      // Whatever the human changed, committed or not, reaches the first resumed prompt.
+      const manual = await manualChangesOf(repo, active?.baseSha ?? null);
+      if (manual.humanCommitsOverCheckpoints) {
+        const advice = state.status === 'failed' || tamper ? '' : ' Prefer leaving pause-time changes uncommitted: resume wraps them into one manual checkpoint.';
+        log(`warning: human commits sit on top of earlier checkpoints; those checkpoints stay in history and their files are not re-checked by pre-commit at closure.${advice}`);
+      }
+      if (!(await isClean(repo))) await manualCheckpoint(repo, specId);
+      manualChanges = manual.paths;
+      if (state.status === 'breaker' && active) active.stallCount = 0;
     }
 
     // CLI overrides go into the state only after the recovery checks above.
-    if (opts.maxIterations !== undefined && opts.maxIterations !== null) state.runOptions.maxIterations = opts.maxIterations;
-    if (opts.maxUsd !== undefined && opts.maxUsd !== null) state.runOptions.maxUsd = opts.maxUsd;
-    try {
-      resolveGoalBudget({ cli: { maxUsd: state.runOptions.maxUsd }, goal, config });
-      const spec = state.currentSpec ? index.get(state.currentSpec) : undefined;
-      if (spec) resolveSpecBudget({ cli: { maxIterations: state.runOptions.maxIterations }, spec, config });
-    } catch (e) {
-      return userError(e);
-    }
+    state.runOptions = runOptions;
     state.status = 'running';
     state.breakerReason = null;
     await reconcileStartup(repo, state, await loadSpecIndex(repo, config.paths.specs), goal);
