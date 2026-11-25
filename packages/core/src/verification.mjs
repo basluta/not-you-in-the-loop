@@ -9,7 +9,7 @@ import { buildVerdictMessage } from './commit-message.mjs';
 import { rewriteStatusLine } from './spec-parser.mjs';
 import { writeFileAtomic } from './fs-atomic.mjs';
 import { git, headSha, currentBranch, isClean, isAncestor, authorIdent, commitTrailers } from './git.mjs';
-import { loadSpecIndex, loadGoal, topoOrder, dependentsOf, goalStatusFromSpecs } from './spec-index.mjs';
+import { loadSpecIndex, loadGoal, topoOrder, dependentsOf, goalStatusFromSpecs, transitiveDeps } from './spec-index.mjs';
 import { newSpecState } from './state-store.mjs';
 import { signArgs } from './closure.mjs';
 
@@ -71,12 +71,20 @@ export function verificationCandidates(index, goal) {
   for (const id of topoOrder(index, goal.specs)) {
     const spec = index.get(id);
     if (spec?.parsed.frontmatter.status !== 'built') continue;
-    const blockedBy = spec.parsed.frontmatter.depends_on.filter((d) => index.get(d)?.parsed.frontmatter.status !== 'done').sort();
+    const blockedBy = notDone(index, id);
     if (blockedBy.length) waiting.push({ id, blockedBy });
     else eligible.push(id);
   }
   return { eligible, waiting };
 }
+
+/**
+ * The dependencies of `id`, direct or transitive, that are not done yet.
+ * @param {SpecIndex} index
+ * @param {string} id
+ * @returns {string[]}
+ */
+const notDone = (index, id) => [...transitiveDeps(index, id)].filter((d) => index.get(d)?.parsed.frontmatter.status !== 'done').sort();
 
 /**
  * Why `specId` cannot be verified now, or null.
@@ -90,7 +98,7 @@ export function verificationProblem(index, goal, specId) {
   if (!goal.specs.includes(specId) || !spec) return `${specId} is not in the goal ${goal.id}`;
   const status = spec.parsed.frontmatter.status;
   if (status !== 'built') return `${specId} is ${status}, not built: only built specs can be verified`;
-  const waiting = spec.parsed.frontmatter.depends_on.filter((d) => index.get(d)?.parsed.frontmatter.status !== 'done').sort();
+  const waiting = notDone(index, specId);
   if (waiting.length) {
     return `${specId} waits for ${waiting.map((d) => `${d} (${index.get(d)?.parsed.frontmatter.status ?? 'unknown'})`).join(', ')} to be done`;
   }
@@ -169,6 +177,7 @@ async function finishVerdict({ repo, store, config, state, goal, commit }) {
  * @returns {Promise<{commit: string, reopened: string[]}>}
  */
 export async function recordVerdict({ repo, store, config, state, index, goal, specId, verdict, note, by }) {
+  if (verdict !== 'pass' && verdict !== 'fail') throw new VerifyRefusal(`a verdict is pass or fail, not ${JSON.stringify(verdict)}`);
   if (verdict === 'fail' && !note.trim()) throw new VerifyRefusal('a fail needs a note: say what you saw, so the next round can fix it');
   const problem = verificationProblem(index, goal, specId);
   if (problem) throw new VerifyRefusal(problem);
@@ -182,24 +191,29 @@ export async function recordVerdict({ repo, store, config, state, index, goal, s
   const round = state.specs[specId]?.round ?? 1;
   const reopened = verdict === 'fail' ? dependentsOf(index, goal, specId).filter((id) => index.get(id)?.parsed.frontmatter.status === 'built') : [];
   const preVerifyHead = /** @type {string} */ (await headSha(repo));
+  // Every rewritten text and the message are prepared before anything is
+  // written: a spec that no longer reads `built` stops here, untouched.
+  const touched = [spec, ...reopened.map((id) => /** @type {IndexedSpec} */ (index.get(id)))];
+  /** @type {[string, string][]} */
+  const rewritten = [];
+  for (const sp of touched) {
+    const file = join(repo, sp.path);
+    rewritten.push([file, rewriteStatusLine(await readFile(file, 'utf8'), 'built', verdict === 'pass' ? 'done' : 'ready')]);
+  }
+  const message = buildVerdictMessage({ frontmatter: spec.parsed.frontmatter, configTrailers: config.commit.trailers, specId, round, verdict, note, by, reopened });
 
   // 1. The entry comes first: every later step is replayed or rolled back from it.
   state.verifying = { spec: specId, round, verdict, note, by, reopened, preVerifyHead };
   await store.writeState(state);
 
-  // 2. Only status lines change.
-  const touched = [spec, ...reopened.map((id) => /** @type {IndexedSpec} */ (index.get(id)))];
-  for (const sp of touched) {
-    const file = join(repo, sp.path);
-    await writeFileAtomic(file, rewriteStatusLine(await readFile(file, 'utf8'), 'built', verdict === 'pass' ? 'done' : 'ready'));
-  }
-
-  // 3. A human commit: the project's hooks run as git runs them.
   await mkdir(store.paths.tmp, { recursive: true });
   const msgFile = join(store.paths.tmp, `verdict-msg-${randomBytes(6).toString('hex')}`);
   try {
+    // 2. Only status lines change.
+    for (const [file, text] of rewritten) await writeFileAtomic(file, text);
+    // 3. A human commit: the project's hooks run as git runs them.
     await git(repo, ['add', '--', ...touched.map((sp) => sp.path)]);
-    await writeFile(msgFile, buildVerdictMessage({ frontmatter: spec.parsed.frontmatter, configTrailers: config.commit.trailers, specId, round, verdict, note, by, reopened }));
+    await writeFile(msgFile, message);
     const commit = await git(repo, ['commit', '-q', '--cleanup=verbatim', '-F', msgFile, ...signArgs(config)], { allowFail: true });
     if (commit.code !== 0) {
       // The tree was checked clean just before step 1: nothing of the human's is lost.
@@ -209,6 +223,15 @@ export async function recordVerdict({ repo, store, config, state, index, goal, s
       await store.writeState(state);
       throw new VerifyRefusal(`the verdict commit failed, so nothing was recorded:\n${`${commit.stdout}${commit.stderr}`.trim()}${retry}`);
     }
+  } catch (e) {
+    // Anything else that breaks before the commit rolls back the same way.
+    if (state.verifying) {
+      await git(repo, ['reset', '-q', '--hard', preVerifyHead]);
+      await git(repo, ['clean', '-q', '-fd']);
+      state.verifying = null;
+      await store.writeState(state);
+    }
+    throw e;
   } finally {
     await rm(msgFile, { force: true });
   }

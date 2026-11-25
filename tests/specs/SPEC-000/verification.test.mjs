@@ -13,7 +13,7 @@ import { sharedStartup } from '../../../packages/core/src/startup.mjs';
 import { headSha, commitTrailers } from '../../../packages/core/src/git.mjs';
 import { runGoal } from '../../../packages/core/src/goal-runner.mjs';
 import {
-  VerifyRefusal, checkVerifyPreconditions, verificationCandidates, recordVerdict, reconcileVerifying, findBuiltCommit,
+  VerifyRefusal, checkVerifyPreconditions, verificationCandidates, verificationProblem, recordVerdict, reconcileVerifying, findBuiltCommit,
 } from '../../../packages/core/src/verification.mjs';
 
 /** @typedef {import('../../../packages/core/src/types.mjs').State} State */
@@ -230,7 +230,8 @@ test('eligibility requires done dependencies and is re-evaluated after each verd
     let ctx = await context(p, store);
     assert.deepEqual(verificationCandidates(ctx.index, ctx.goal), {
       eligible: ['SPEC-001'],
-      waiting: [{ id: 'SPEC-002', blockedBy: ['SPEC-001'] }, { id: 'SPEC-003', blockedBy: ['SPEC-002'] }],
+      // Dependencies count transitively: SPEC-003 also waits for SPEC-001.
+      waiting: [{ id: 'SPEC-002', blockedBy: ['SPEC-001'] }, { id: 'SPEC-003', blockedBy: ['SPEC-001', 'SPEC-002'] }],
     });
     await recordVerdict({ ...ctx, specId: 'SPEC-001', verdict: 'pass', note: '', by: BY });
     ctx = await context(p, store);
@@ -652,6 +653,53 @@ test('onSpecVerified exceptions land in the verification receipt', async () => {
     const s = await readState(store);
     assert.equal(s.specs['SPEC-002'].status, 'done', 'the verdict stands');
     assert.equal(s.status, 'done');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a built spec waits for every transitive dependency, not only its direct ones', async () => {
+  const { p, store } = await verifyProject([
+    { id: 'SPEC-001', status: 'built' },
+    { id: 'SPEC-002', status: 'done', dependsOn: ['SPEC-001'] },
+    { id: 'SPEC-003', status: 'built', dependsOn: ['SPEC-002'] },
+  ]);
+  try {
+    const { index, goal } = await context(p, store);
+    const c = verificationCandidates(index, goal);
+    assert.deepEqual(c.eligible, ['SPEC-001']);
+    assert.deepEqual(c.waiting, [{ id: 'SPEC-003', blockedBy: ['SPEC-001'] }]);
+    assert.match(String(verificationProblem(index, goal, 'SPEC-003')), /SPEC-001 \(built\)/);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a verdict other than pass or fail is refused before anything is written', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
+  try {
+    const before = await headSha(p.dir);
+    await assert.rejects(recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: /** @type {any} */ ('maybe'), note: 'hmm', by: BY }), VerifyRefusal);
+    assert.equal(await headSha(p.dir), before);
+    assert.equal(await statusOf(p, 'SPEC-001'), 'built');
+    assert.equal((await readState(store)).verifying, null);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a spec file that no longer reads built is refused before verifying is persisted or any file changes', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'] }]);
+  try {
+    const ctx = await context(p, store);
+    // The dependent changed on disk (and was committed) after the session loaded the index.
+    await p.write('specs/SPEC-002.md', (await p.read('specs/SPEC-002.md')).replace('status: built', 'status: ready'));
+    await p.git('commit', '-qam', 'chore: a human edit during the check');
+    const before = await headSha(p.dir);
+    await assert.rejects(recordVerdict({ ...ctx, specId: 'SPEC-001', verdict: 'fail', note: 'broken', by: BY }));
+    assert.equal(await headSha(p.dir), before);
+    assert.equal(await p.git('status', '--porcelain'), '', 'no file was left rewritten');
+    assert.equal((await readState(store)).verifying, null, 'no pending verdict was left behind');
   } finally {
     await p.cleanup();
   }

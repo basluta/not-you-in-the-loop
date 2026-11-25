@@ -129,7 +129,7 @@ const statusOf = (index, id) => index.get(id)?.parsed.frontmatter.status;
  * @param {string} id
  * @returns {Set<string>}
  */
-function transitiveDeps(index, id) {
+export function transitiveDeps(index, id) {
   const seen = new Set();
   const stack = [...depsOf(index, id)];
   while (stack.length) {
