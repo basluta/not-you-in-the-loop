@@ -36,8 +36,16 @@ const get = (m, k) => (Object.hasOwn(m, k) ? m[k] : 'absent');
  * @param {import('node:fs').Stats} st
  */
 async function fileFingerprint(abs, st) {
-  const exec = (st.mode & 0o111) !== 0 ? 'x' : '-';
-  return sha256(Buffer.concat([Buffer.from(`file:${exec}:`), await readFile(abs)]));
+  // Every permission bit counts: a hook with no owner execute bit stops running.
+  const mode = (st.mode & 0o7777).toString(8);
+  try {
+    return sha256(Buffer.concat([Buffer.from(`file:${mode}:`), await readFile(abs)]));
+  } catch (e) {
+    const code = /** @type {NodeJS.ErrnoException} */ (e).code;
+    // An unreadable file is a fingerprint of its own, so chmod 000 trips the breaker.
+    if (code === 'EACCES' || code === 'EPERM') return sha256(`unreadable:${mode}`);
+    throw e;
+  }
 }
 
 /**
@@ -54,6 +62,7 @@ async function fingerprintOf(abs) {
   } catch (e) {
     const code = /** @type {NodeJS.ErrnoException} */ (e).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return 'absent';
+    if (code === 'EACCES' || code === 'EPERM') return 'unreachable';
     throw e;
   }
   if (st.isSymbolicLink()) {
@@ -94,6 +103,10 @@ async function walk(dir, opts = {}) {
     } catch (e) {
       const code = /** @type {NodeJS.ErrnoException} */ (e).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') return;
+      if (code === 'EACCES' || code === 'EPERM') {
+        out[rel ? `${rel}/@unreadable` : `${ROOT}/@unreadable`] = 'unreadable';
+        return;
+      }
       throw e;
     }
     for (const e of entries) {

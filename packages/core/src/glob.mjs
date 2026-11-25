@@ -23,7 +23,8 @@ const CACHE_MAX = 1024;
  */
 function checkRelative(p, what) {
   if (typeof p !== 'string' || p === '') throw new GlobError(`a ${what} must be a non-empty string`);
-  if (p.startsWith('/') || /^[A-Za-z]:/.test(p)) throw new GlobError(`absolute ${what} is not allowed: ${p}`);
+  // A drive letter needs a separator after the colon: `a:b` is a valid POSIX file name.
+  if (p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p)) throw new GlobError(`absolute ${what} is not allowed: ${p}`);
   for (const seg of p.split('/')) {
     if (seg === '..') throw new GlobError(`'..' is not allowed in a ${what}: ${p}`);
     if (seg === '' || seg === '.') throw new GlobError(`a ${what} must be canonical (no '//', './' or trailing '/'): ${p}`);

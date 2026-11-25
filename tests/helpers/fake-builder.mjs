@@ -7,7 +7,7 @@
 // in the current directory:
 //   {write, content} {delete} {rename: [from, to]} {copy: [from, to]}
 //   {git: string[]} {sleepMs} {exit} {usage: Usage} {spawnChild: pidFile}
-//   {savePrompt: path}
+//   {savePrompt: path} {exec: argv} (runs a program, no shell)
 // `{exit: n}` stops the remaining steps. With `{usage}`, the last stdout line
 // is `{"nyitlUsage": {...}}`.
 import { readFileSync, writeFileSync, existsSync, mkdirSync, rmSync, renameSync, copyFileSync } from 'node:fs';
@@ -47,6 +47,8 @@ for (const step of steps) {
     copyFileSync(step.copy[0], step.copy[1]);
   } else if ('git' in step) {
     spawnSync('git', step.git, { stdio: 'ignore' });
+  } else if ('exec' in step) {
+    spawnSync(step.exec[0], step.exec.slice(1), { stdio: 'ignore' });
   } else if ('sleepMs' in step) {
     await sleep(step.sleepMs);
   } else if ('usage' in step) {

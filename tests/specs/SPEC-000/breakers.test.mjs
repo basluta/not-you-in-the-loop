@@ -309,3 +309,59 @@ test('a continued run over the goal budget does not start a reopened spec', asyn
     await p.cleanup();
   }
 });
+
+test('resume after a budget breaker does not start another iteration over the same budget', async () => {
+  const p = await project({ budget: { max_iterations: 1 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'bad' }]] } });
+  try {
+    assert.equal((await run(p)).exitCode, 2);
+    assert.equal((await state(p)).breakerReason, 'max_iterations');
+    const again = await resumeGoal({ cwd: p.dir, log: () => {} });
+    assert.equal(again.exitCode, 2, again.message);
+    const s = await state(p);
+    assert.equal(s.breakerReason, 'max_iterations');
+    assert.equal(s.specs['SPEC-001'].iterations, 1, 'no iteration ran over the budget');
+    assert.equal(await readFile(`${p.scenarioPath}.count`, 'utf8'), '1', 'the builder was not called again');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a builder that replaces .nyitl/receipts with a file trips the tamper breaker, not a failure', async () => {
+  const p = await project({ scenario: { iterations: [[{ delete: '.nyitl/receipts' }, { write: '.nyitl/receipts', content: 'x' }, { write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    const r = await run(p);
+    assert.equal(r.exitCode, 2, r.message);
+    const s = await state(p);
+    assert.equal(s.status, 'breaker');
+    assert.equal(s.breakerReason, 'tamper');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a hook file made unreadable trips the tamper breaker instead of crashing', async (t) => {
+  if (process.getuid?.() === 0) return t.skip('root reads any file');
+  const p = await project({ scenario: { iterations: [[{ write: '.git/hooks/post-merge', content: '#!/bin/sh\n' }, { exec: ['chmod', '000', '.git/hooks/post-merge'] }, { write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    const r = await run(p);
+    assert.equal(r.exitCode, 2, r.message);
+    assert.equal((await state(p)).breakerReason, 'tamper');
+  } finally {
+    await chmod(join(p.dir, '.git/hooks/post-merge'), 0o644).catch(() => {});
+    await p.cleanup();
+  }
+});
+
+test('an unreadable file left by the builder in a protected folder fails the Scope gate', async (t) => {
+  if (process.getuid?.() === 0) return t.skip('root reads any file');
+  const p = await project({ budget: { max_iterations: 1 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }, { write: 'specs/pipe', content: 'x' }, { exec: ['chmod', '000', 'specs/pipe'] }]] } });
+  try {
+    const r = await run(p);
+    assert.notEqual((await state(p)).specs['SPEC-001'].status, 'built', r.message);
+    const receipts = await readFile(join(p.dir, '.nyitl/last-receipt.json'), 'utf8');
+    assert.match(receipts, /"path": ?"specs\/pipe"/);
+    assert.match(receipts, /special-file/);
+  } finally {
+    await p.cleanup();
+  }
+});

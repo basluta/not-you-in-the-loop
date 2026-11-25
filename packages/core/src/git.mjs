@@ -2,8 +2,8 @@
 // disables core.fsmonitor (a command the repository config could point at agent
 // code) and sets GIT_TERMINAL_PROMPT=0; path lists are read with `-z`.
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
+import { existsSync, constants } from 'node:fs';
+import { mkdir, rm, lstat, access } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
@@ -200,6 +200,36 @@ function parseNumstat(out) {
 }
 
 /**
+ * True when `rel`, a path read from git's error output, names an entry inside
+ * the repository that git really cannot record: an unreadable regular file, a
+ * FIFO, a socket or a device, reached through real directories only. git
+ * prints an unreadable file's name raw, so a crafted name can forge an error
+ * line; nothing else may ever be deleted on its word.
+ * @param {string} repo
+ * @param {string} rel
+ */
+async function isUnrecordable(repo, rel) {
+  const parts = rel.split('/');
+  if (rel.startsWith('/') || parts.some((s) => s === '' || s === '.' || s === '..') || parts[0] === '.git' || parts[0] === '.nyitl') return false;
+  try {
+    for (let i = 1; i < parts.length; i++) {
+      if (!(await lstat(join(repo, ...parts.slice(0, i)))).isDirectory()) return false;
+    }
+    const st = await lstat(join(repo, rel));
+    if (st.isSymbolicLink() || st.isDirectory()) return false;
+    if (!st.isFile()) return true;
+  } catch {
+    return false;
+  }
+  try {
+    await access(join(repo, rel), constants.R_OK);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * Runs `fn` with a fresh temporary index holding HEAD plus every working-tree
  * change (`add -A`), so the real index is never touched. Entries git cannot
  * record (FIFOs, sockets or devices in place of tracked files, unreadable
@@ -229,7 +259,9 @@ async function withWorktreeIndex(repo, tmpDir, fn) {
         ...[...added.stderr.matchAll(/^error: unable to index file '(.+)'$/gm)].map((m) => m[1]),
       ];
       // git may report one entry per attempt; keep going while each attempt removes a new one.
-      const fresh = special.filter((p) => !removedSpecial.includes(p));
+      /** @type {string[]} */
+      const fresh = [];
+      for (const p of special) if (!removedSpecial.includes(p) && (await isUnrecordable(repo, p))) fresh.push(p);
       if (fresh.length === 0) throw new GitError(`git add -A failed (exit ${added.code}): ${added.stderr.trim()}`, added.code, added.stderr);
       for (const p of fresh) {
         await rm(join(repo, p), { force: true });
@@ -342,12 +374,13 @@ export async function updateRef(repo, ref, sha) {
 export async function commitTrailers(repo, sha) {
   const r = await git(repo, ['log', '-1', '--format=%(trailers:only,unfold)', sha]);
   /** @type {Record<string, string[]>} */
-  const out = {};
+  const out = Object.create(null);
   for (const line of r.stdout.split(/\r?\n/)) {
     const m = /^([^:\s]+):\s?(.*?)\r?$/.exec(line);
     if (m) (out[m[1]] ??= []).push(m[2]);
   }
-  return out;
+  // Collected without a prototype (a trailer named toString must not clash), returned as plain data.
+  return { ...out };
 }
 
 /**

@@ -280,7 +280,12 @@ export async function runIteration(args) {
     const receipt = receiptFor('breaker', null);
     await callHook('afterGates', ctx, receipt);
     await pause.critical(async () => {
-      await store.writeReceipt(receipt);
+      // The builder may have broken .nyitl/receipts itself: the breaker must still stand.
+      try {
+        await store.writeReceipt(receipt);
+      } catch (e) {
+        receipt.warnings.push(`the breaker receipt could not be written: ${/** @type {Error} */ (e).message}`);
+      }
       await store.clearActiveIteration();
     });
     return resultOf(receipt);
@@ -320,7 +325,9 @@ export async function runIteration(args) {
   ctx.changedFiles = diff.files;
 
   // 6.1 Scope: always runs, even after a crash or a pause.
-  const scope = await runScopeGate({ repo, store, spec, config, goalPath, changedFiles: diff.files, extraViolations: tamper.violations });
+  // Entries git could not record were deleted to compute the diff: the builder made them.
+  const special = worktree.removedSpecial.map((p) => ({ path: p, rule: /** @type {const} */ ('special-file') }));
+  const scope = await runScopeGate({ repo, store, spec, config, goalPath, changedFiles: diff.files, extraViolations: [...tamper.violations, ...special] });
   gates.push(scope.result);
   violations.push(...scope.violations);
   postScopeTree = scope.postScopeTree;

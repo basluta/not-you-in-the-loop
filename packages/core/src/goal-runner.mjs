@@ -295,6 +295,14 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
 
       const iteration = specState.iterations + 1;
       const budget = resolveSpecBudget({ cli: { maxIterations: opts.maxIterations }, spec, config });
+      // Within a round (a resume after a budget breaker, a pause or a crash), the
+      // budgets that stopped it must have been raised before another iteration.
+      if (specState.iterations > specState.roundStart.iterations) {
+        const specOver = checkSpecBudget(specState, budget);
+        if (specOver) return await tripBreaker(specOver, `the ${specId} budget for round ${specState.round} is spent`);
+        const goalOver = checkGoalBudget(state, goalBudget);
+        if (goalOver) return await tripBreaker(goalOver, 'the goal budget is spent');
+      }
       const adapterName = opts.adapter ?? config.builder.adapter;
       const adapterOptions = adapterName === config.builder.adapter ? config.builder.options : {};
       const r = await runIteration({
@@ -646,7 +654,8 @@ async function recoverCrash({ repo, store, config, goalPath, state, index, log }
     if (!snapshot) countUpTo(specState.iterations + 1);
     const iteration = specState.iterations;
     const diff = await tempIndexDiff(repo, store.paths.tmp);
-    const scope = await runScopeGate({ repo, store, spec, config, goalPath, changedFiles: diff.files, extraViolations: extra });
+    const special = diff.removedSpecial.map((p) => ({ path: p, rule: /** @type {const} */ ('special-file') }));
+    const scope = await runScopeGate({ repo, store, spec, config, goalPath, changedFiles: diff.files, extraViolations: [...extra, ...special] });
     if (scope.violations.length) log(`crash recovery restored: ${scope.violations.map((v) => `${v.path ?? '(repository)'} [${v.rule}]`).join(', ')}`);
     const sha = await checkpointCommit(repo, {
       message: `chore(nyitl): checkpoint ${specId} iter ${iteration} wip [crash]`,

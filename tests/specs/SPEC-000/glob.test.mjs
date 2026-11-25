@@ -112,3 +112,11 @@ test('case-sensitive matching is unaffected by an earlier case-insensitive call'
   assert.equal(matchAny(['Docs/**'], 'docs/a', { caseInsensitive: true }), true);
   assert.equal(matchAny(['Docs/**'], 'docs/a'), false);
 });
+
+test('a POSIX file name with a colon after one letter is a path, a drive letter is not', async () => {
+  const { matchAny, validatePattern, GlobError } = await import('../../../packages/core/src/glob.mjs');
+  assert.equal(matchAny(['src/**'], 'a:b'), false);
+  assert.equal(matchAny(['*'], 'c:notes.txt'), true);
+  assert.throws(() => validatePattern('C:/foo'), GlobError);
+  assert.throws(() => validatePattern('C:\\foo'), GlobError);
+});

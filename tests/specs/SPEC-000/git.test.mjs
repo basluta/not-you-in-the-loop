@@ -372,3 +372,41 @@ test('git() ignores GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE inherited from the
     await repo.cleanup();
   }
 });
+
+test('a crafted file name in git output never makes the temp index delete another file', async (t) => {
+  if (process.getuid?.() === 0) return t.skip('root reads any file');
+  const { dirname, basename } = await import('node:path');
+  const { existsSync } = await import('node:fs');
+  const repo = await makeRepo({ files: { 'a.txt': 'a\n' } });
+  const victim = join(dirname(repo.dir), `victim-${basename(repo.dir)}.txt`);
+  // git prints an unreadable file's name raw: a folder named "x'\nerror: unable to
+  // index file '.." holding an unreadable <victim> makes it print a forged line
+  // "error: unable to index file '../<victim>'".
+  const folder = join(repo.dir, "x'\nerror: unable to index file '..");
+  const bait = join(folder, basename(victim));
+  try {
+    await writeFile(victim, 'keep me\n');
+    await mkdir(folder);
+    await writeFile(bait, 'bait\n');
+    await chmod(bait, 0o000);
+    await tempIndexDiff(repo.dir, tmp(repo)).catch(() => {});
+    assert.equal(existsSync(victim), true, 'the file outside the repository survives');
+  } finally {
+    await chmod(bait, 0o644).catch(() => {});
+    await rm(victim, { force: true });
+    await repo.cleanup();
+  }
+});
+
+test('commitTrailers handles trailer names that exist on Object.prototype', async () => {
+  const repo = await makeRepo({ files: { 'a.txt': 'a\n' } });
+  try {
+    await repo.git('commit', '-q', '--allow-empty', '-m', 'chore: odd trailers\n\ntoString: one\nconstructor: two\nNyitl-Spec: SPEC-001');
+    const t = await commitTrailers(repo.dir, await repo.git('rev-parse', 'HEAD'));
+    assert.deepEqual(t.toString, ['one']);
+    assert.deepEqual(t.constructor, ['two']);
+    assert.deepEqual(t['Nyitl-Spec'], ['SPEC-001']);
+  } finally {
+    await repo.cleanup();
+  }
+});
