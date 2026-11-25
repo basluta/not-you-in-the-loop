@@ -22,6 +22,8 @@ import { join, delimiter } from 'node:path';
 /** @type {[string, PackageManager][]} Lockfiles, the first match wins. */
 const LOCKFILES = [['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn'], ['bun.lockb', 'bun'], ['bun.lock', 'bun'], ['package-lock.json', 'npm']];
 const LEFTHOOK = ['lefthook.yml', 'lefthook.yaml', '.lefthook.yml', '.lefthook.yaml'];
+/** Lefthook reads every one of these local overrides, whichever main config name the repo uses. */
+const LEFTHOOK_LOCAL = ['lefthook-local.yml', 'lefthook-local.yaml', '.lefthook-local.yml', '.lefthook-local.yaml'];
 const COMMITLINT = /^(commitlint\.config\.[cm]?[jt]s|\.commitlintrc(\.(json|ya?ml|[cm]?[jt]s))?)$/;
 const CONTEXT_FILES = ['AGENTS.md', 'CLAUDE.md'];
 const TYPECHECK_SCRIPTS = ['typecheck', 'type-check'];
@@ -75,7 +77,7 @@ async function onPath(name) {
 export async function scanProject(repoRoot, { hasCommand = onPath } = {}) {
   /** @type {string[]} */
   const warnings = [];
-  const entries = new Set(await readdir(repoRoot).catch(() => []));
+  const entries = new Set(await readdir(repoRoot));
   const has = (/** @type {string} */ name) => entries.has(name);
 
   /** @type {Record<string, any>|null} */
@@ -83,7 +85,11 @@ export async function scanProject(repoRoot, { hasCommand = onPath } = {}) {
   if (has('package.json')) {
     try {
       const parsed = JSON.parse(await readFile(join(repoRoot, 'package.json'), 'utf8'));
-      pkg = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) pkg = parsed;
+      else {
+        warnings.push('package.json is not a JSON object: its scripts were not read');
+        pkg = {};
+      }
     } catch {
       warnings.push('package.json is not valid JSON: its scripts were not read');
       pkg = {};
@@ -95,15 +101,19 @@ export async function scanProject(repoRoot, { hasCommand = onPath } = {}) {
   const packageManager = locks[0]?.[1] ?? (pkg ? 'npm' : null);
   if (new Set(locks.map(([, pm]) => pm)).size > 1) warnings.push(`several lockfiles (${locks.map(([f]) => f).join(', ')}): ${packageManager} was chosen`);
 
-  const monorepo = { workspaces: pkg?.workspaces !== undefined, pnpmWorkspace: has('pnpm-workspace.yaml'), nx: has('nx.json') };
+  const ws = pkg?.workspaces;
+  const workspaces = (Array.isArray(ws) && ws.length > 0) || (Array.isArray(ws?.packages) && ws.packages.length > 0);
+  const monorepo = { workspaces, pnpmWorkspace: has('pnpm-workspace.yaml'), nx: has('nx.json') };
   const deps = { ...pkg?.dependencies, ...pkg?.devDependencies };
   const typescript = has('tsconfig.json') || has('tsconfig.base.json') || 'typescript' in deps;
 
   const pkgScripts = pkg?.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
   /** @type {{test?: string, typecheck?: string}} */
   const scripts = {};
-  if (typeof pkgScripts.test === 'string') scripts.test = pkgScripts.test;
-  const typecheckName = TYPECHECK_SCRIPTS.find((s) => typeof pkgScripts[s] === 'string');
+  /** A script counts only when it has a command. @param {string} name */
+  const present = (name) => typeof pkgScripts[name] === 'string' && pkgScripts[name].trim() !== '';
+  if (present('test')) scripts.test = pkgScripts.test;
+  const typecheckName = TYPECHECK_SCRIPTS.find(present);
   if (typecheckName) scripts.typecheck = pkgScripts[typecheckName];
 
   /** @type {string[]} */
@@ -112,13 +122,13 @@ export async function scanProject(repoRoot, { hasCommand = onPath } = {}) {
   let tool = null;
   if (LEFTHOOK.some(has)) {
     tool = 'lefthook';
-    tamperWatch.push('lefthook-local.yml');
+    tamperWatch.push(...LEFTHOOK_LOCAL);
   }
   if ((await kindOf(join(repoRoot, '.husky'))) === 'dir') {
     tool ??= 'husky';
     tamperWatch.push('.husky/_/**');
   }
-  const commitlint = [...entries].some((e) => COMMITLINT.test(e)) || pkg?.commitlint !== undefined;
+  const commitlint = [...entries].some((e) => COMMITLINT.test(e)) || Boolean(pkg?.commitlint && typeof pkg.commitlint === 'object');
 
   /** @type {string[]} */
   const contextFiles = [];

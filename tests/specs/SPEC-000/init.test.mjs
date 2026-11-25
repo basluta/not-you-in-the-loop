@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, realpath, writeFile, mkdir, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, realpath, writeFile, mkdir, readFile, symlink, lstat, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
@@ -13,6 +13,8 @@ import { runInit } from '../../../packages/cli/src/init.mjs';
 import { main } from '../../../packages/cli/src/main.mjs';
 
 const none = async () => false;
+
+const LEFTHOOK_LOCAL = ['lefthook-local.yml', 'lefthook-local.yaml', '.lefthook-local.yml', '.lefthook-local.yaml'];
 
 /**
  * A temporary directory holding `files`.
@@ -46,7 +48,7 @@ test('scans a metrima-like pnpm + Nx + lefthook + commitlint repo', async () => 
     assert.deepEqual(r.monorepo, { workspaces: false, pnpmWorkspace: true, nx: true });
     assert.equal(r.typescript, true);
     assert.deepEqual(r.scripts, { test: 'nx run-many -t test' });
-    assert.deepEqual(r.hooks, { tool: 'lefthook', commitlint: true, tamperWatch: ['lefthook-local.yml'] });
+    assert.deepEqual(r.hooks, { tool: 'lefthook', commitlint: true, tamperWatch: LEFTHOOK_LOCAL });
     assert.deepEqual(r.contextFiles, ['AGENTS.md']);
     assert.deepEqual(r.verify, { test: 'pnpm nx affected -t test --base={base}', typecheck: null });
     assert.ok(r.warnings.some((w) => w.includes('add exclusions such as --exclude=<project> by hand')), r.warnings.join('\n'));
@@ -171,7 +173,7 @@ test('generated files are valid', async () => {
     assert.equal(config.verify.test, 'npm test');
     assert.equal(config.verify.typecheck, 'npm run typecheck');
     assert.deepEqual(config.context.files, ['AGENTS.md']);
-    assert.deepEqual(config.tamper.watch, ['lefthook-local.yml']);
+    assert.deepEqual(config.tamper.watch, LEFTHOOK_LOCAL);
     const specText = await repo.read('specs/SPEC-001.md');
     const spec = parseSpec(specText);
     assert.equal(spec.frontmatter.status, 'draft');
@@ -197,26 +199,204 @@ test('generated files are valid', async () => {
 test('nyitl init reports what it created and the reminder', async () => {
   const repo = await makeRepo();
   try {
+    assert.equal(await repo.read('.gitignore'), '.nyitl/\n', 'the repo starts with .nyitl/ ignored');
     const out = { text: '' };
-    const sink = new Writable({ write(chunk, _enc, cb) { out.text += String(chunk); cb(); } });
+    const err = { text: '' };
+    const sink = (/** @type {{text: string}} */ buf) => new Writable({ write(chunk, _enc, cb) { buf.text += String(chunk); cb(); } });
     const stdin = new PassThrough();
     stdin.end();
-    const code = await main(['init'], { stdin, stdout: sink, stderr: sink, isTTY: false, cwd: repo.dir });
-    assert.equal(code, 0, out.text);
+    const code = await main(['init'], { stdin, stdout: sink(out), stderr: sink(err), isTTY: false, cwd: repo.dir });
+    assert.equal(code, 0, err.text);
     assert.match(out.text, /created specs\/SPEC-001\.md/);
     assert.match(out.text, /commit the generated files before nyitl run\n$/);
     const plain = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-plain-')));
     try {
-      const err = { text: '' };
-      const errSink = new Writable({ write(chunk, _enc, cb) { err.text += String(chunk); cb(); } });
-      const refused = await main(['init'], { stdin, stdout: errSink, stderr: errSink, isTTY: false, cwd: plain });
+      const pOut = { text: '' };
+      const pErr = { text: '' };
+      const refused = await main(['init'], { stdin, stdout: sink(pOut), stderr: sink(pErr), isTTY: false, cwd: plain });
       assert.equal(refused, 1);
-      assert.match(err.text, /git repository/);
+      assert.match(pErr.text, /git repository/);
+      assert.equal(pOut.text, '', 'the refusal goes to stderr only');
     } finally {
       await rm(plain, { recursive: true, force: true });
     }
     assert.equal(await readFile(join(repo.dir, '.gitignore'), 'utf8'), '.nyitl/\n', 'an existing entry is not appended again');
   } finally {
     await repo.cleanup();
+  }
+});
+
+/** @param {string} dir */
+async function cli(dir, /** @type {string[]} */ args) {
+  const out = { text: '' };
+  const err = { text: '' };
+  const stdin = new PassThrough();
+  stdin.end();
+  const sink = (/** @type {{text: string}} */ buf) => new Writable({ write(chunk, _enc, cb) { buf.text += String(chunk); cb(); } });
+  const code = await main(args, { stdin, stdout: sink(out), stderr: sink(err), isTTY: false, cwd: dir });
+  return { code, out: out.text, err: err.text };
+}
+
+test('nyitl init --force --specs-dir goes through the CLI, and a second run keeps every file', async () => {
+  const repo = await makeRepo();
+  try {
+    const first = await cli(repo.dir, ['init', '--specs-dir', 'docs/specs']);
+    assert.equal(first.code, 0, first.err);
+    assert.ok(await repo.exists('docs/specs/GOAL.json'));
+    const again = await cli(repo.dir, ['init', '--specs-dir', 'docs/specs']);
+    assert.equal(again.code, 0, again.err);
+    assert.match(again.out, /kept docs\/specs\/GOAL\.json \(--force overwrites it\)/);
+    await writeFile(join(repo.dir, 'docs/specs/GOAL.json'), '{}\n');
+    const forced = await cli(repo.dir, ['init', '--force', '--specs-dir', 'docs/specs']);
+    assert.equal(forced.code, 0, forced.err);
+    assert.match(forced.out, /created docs\/specs\/GOAL\.json/);
+    assert.notEqual(await repo.read('docs/specs/GOAL.json'), '{}\n');
+    const escape = await cli(repo.dir, ['init', '--specs-dir', '../escape']);
+    assert.equal(escape.code, 1);
+    assert.match(escape.err, /--specs-dir must be/);
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('--specs-dir refuses paths that are not plain folders inside the repository', async () => {
+  const repo = await makeRepo();
+  try {
+    for (const dir of ['', '   ', '.', '..', '../x', '/abs', '.git', '.git/specs', '.nyitl', '.nyitl/specs', 'specs/{a,b}', 'specs/*', 'spe?cs']) {
+      await assert.rejects(runInit({ repoRoot: repo.dir, specsDir: dir, hasCommand: none }), /--specs-dir must be/, JSON.stringify(dir));
+    }
+    assert.equal(await repo.exists('nyitl.config.mjs'), false, 'nothing was written');
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('init never writes through a symbolic link', async () => {
+  const repo = await makeRepo();
+  const outside = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-outside-')));
+  try {
+    await symlink(join(outside, 'missing.mjs'), join(repo.dir, 'nyitl.config.mjs'));
+    const kept = await runInit({ repoRoot: repo.dir, hasCommand: none });
+    assert.ok(kept.skipped.includes('nyitl.config.mjs'), 'a broken symlink counts as an existing file');
+    assert.equal(await repo.exists('../' + outside.split('/').pop() + '/missing.mjs'), false);
+    await writeFile(join(outside, 'target.txt'), 'outside\n');
+    await rm(join(repo.dir, 'nyitl.config.mjs'));
+    await symlink(join(outside, 'target.txt'), join(repo.dir, 'nyitl.config.mjs'));
+    await runInit({ repoRoot: repo.dir, force: true, hasCommand: none });
+    assert.equal(await readFile(join(outside, 'target.txt'), 'utf8'), 'outside\n', 'the link target is untouched');
+    assert.equal((await lstat(join(repo.dir, 'nyitl.config.mjs'))).isSymbolicLink(), false, 'the link was replaced by a file');
+    await assert.rejects(readFile(join(outside, 'missing.mjs')), /ENOENT/);
+  } finally {
+    await repo.cleanup();
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('init creates .gitignore when there is none, and leading spaces do not count as an entry', async () => {
+  const repo = await makeRepo();
+  try {
+    await repo.git('rm', '-q', '.gitignore');
+    await repo.git('commit', '-q', '-m', 'chore: drop gitignore');
+    const r = await runInit({ repoRoot: repo.dir, hasCommand: none });
+    assert.ok(r.created.includes('.gitignore'));
+    assert.equal(await repo.read('.gitignore'), '.nyitl/\n');
+    await writeFile(join(repo.dir, '.gitignore'), ' .nyitl/\n');
+    await runInit({ repoRoot: repo.dir, hasCommand: none });
+    assert.equal(await repo.read('.gitignore'), ' .nyitl/\n.nyitl/\n', 'a leading space makes a different pattern');
+    await writeFile(join(repo.dir, '.gitignore'), 'node_modules/\n.nyitl/   \n');
+    await runInit({ repoRoot: repo.dir, hasCommand: none });
+    assert.equal(await repo.read('.gitignore'), 'node_modules/\n.nyitl/   \n', 'trailing spaces are ignored by git');
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('scanProject fails on a repository root it cannot read', async () => {
+  await assert.rejects(scanProject(join(tmpdir(), `nyitl-missing-${process.pid}-${Date.now()}`), { hasCommand: none }), /ENOENT/);
+});
+
+test('lefthook under any of its config names watches every local override file', async () => {
+  for (const name of ['lefthook.yaml', '.lefthook.yml', '.lefthook.yaml']) {
+    const f = await fixture({ [name]: 'pre-commit: {}\n' });
+    try {
+      const r = await scanProject(f.dir, { hasCommand: none });
+      assert.deepEqual(r.hooks.tamperWatch, LEFTHOOK_LOCAL, name);
+    } finally {
+      await f.cleanup();
+    }
+  }
+});
+
+test('bun lockfiles select bun, which runs the test script with bun run', async () => {
+  for (const lock of ['bun.lockb', 'bun.lock']) {
+    const f = await fixture({ 'package.json': JSON.stringify({ name: 'app', scripts: { test: 'bun test' } }), [lock]: '' });
+    try {
+      const r = await scanProject(f.dir, { hasCommand: none });
+      assert.equal(r.packageManager, 'bun', lock);
+      assert.equal(r.verify.test, 'bun run test', lock);
+    } finally {
+      await f.cleanup();
+    }
+  }
+});
+
+test('package.json problems and conflicting lockfiles are warnings', async () => {
+  const cases = [
+    [{ 'package.json': '{ not json' }, /package\.json is not valid JSON/],
+    [{ 'package.json': '[]' }, /package\.json is not a JSON object/],
+    [{ 'package.json': '{}', 'pnpm-lock.yaml': '', 'package-lock.json': '{}' }, /several lockfiles \(pnpm-lock\.yaml, package-lock\.json\): pnpm was chosen/],
+  ];
+  for (const [files, warning] of /** @type {[Record<string, string>, RegExp][]} */ (cases)) {
+    const f = await fixture(files);
+    try {
+      const r = await scanProject(f.dir, { hasCommand: none });
+      assert.ok(r.warnings.some((w) => warning.test(w)), `${warning}: ${r.warnings.join(' | ')}`);
+    } finally {
+      await f.cleanup();
+    }
+  }
+});
+
+test('blank scripts and empty workspaces or commitlint fields count as absent', async () => {
+  const f = await fixture({
+    'package.json': JSON.stringify({ name: 'app', scripts: { test: '   ', typecheck: '', 'type-check': 'tsc --noEmit' }, workspaces: [], commitlint: null }),
+    'package-lock.json': '{}\n',
+  });
+  try {
+    const r = await scanProject(f.dir, { hasCommand: none });
+    assert.deepEqual(r.scripts, { typecheck: 'tsc --noEmit' });
+    assert.deepEqual(r.verify, { test: null, typecheck: 'npm run type-check' });
+    assert.equal(r.monorepo.workspaces, false);
+    assert.equal(r.hooks.commitlint, false);
+  } finally {
+    await f.cleanup();
+  }
+  const g = await fixture({ 'package.json': JSON.stringify({ name: 'app', workspaces: { packages: ['packages/*'] }, commitlint: { extends: ['@commitlint/config-conventional'] } }) });
+  try {
+    const r = await scanProject(g.dir, { hasCommand: none });
+    assert.equal(r.monorepo.workspaces, true);
+    assert.equal(r.hooks.commitlint, true);
+  } finally {
+    await g.cleanup();
+  }
+});
+
+test('the default CLI lookup finds executable files on PATH only', async () => {
+  const bin = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-path-')));
+  const f = await fixture({});
+  const saved = process.env.PATH;
+  try {
+    await writeFile(join(bin, 'claude'), '#!/bin/sh\n');
+    await chmod(join(bin, 'claude'), 0o755);
+    await writeFile(join(bin, 'codex'), '#!/bin/sh\n');
+    await chmod(join(bin, 'codex'), 0o644);
+    await mkdir(join(bin, 'agy'));
+    process.env.PATH = bin;
+    const r = await scanProject(f.dir);
+    assert.deepEqual(r.clis, { claude: true, codex: false, agy: false, gemini: false });
+  } finally {
+    process.env.PATH = saved;
+    await f.cleanup();
+    await rm(bin, { recursive: true, force: true });
   }
 });

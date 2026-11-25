@@ -1,16 +1,28 @@
 // `nyitl init` (design §5.12): writes the project files from the templates,
 // filled from a scan of the repository. It never overwrites a file without
 // `force`, and adds `.nyitl/` to .gitignore once.
-import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
-import { join, dirname, posix } from 'node:path';
-import { scanProject } from '@nyitl/core';
+import { readFile, writeFile, lstat } from 'node:fs/promises';
+import { join, posix } from 'node:path';
+import { scanProject, writeFileAtomic } from '@nyitl/core';
 import { UsageError } from './options.mjs';
 
 const TEMPLATES = new URL('../templates/', import.meta.url);
 const BUILDERS = /** @type {const} */ (['claude', 'codex', 'agy']);
 
-/** @param {string} path */
-const exists = (path) => stat(path).then(() => true, () => false);
+/**
+ * True when anything sits at `path`, a broken symbolic link included; only a
+ * missing entry is false.
+ * @param {string} path
+ */
+async function exists(path) {
+  try {
+    await lstat(path);
+    return true;
+  } catch (e) {
+    if (/** @type {NodeJS.ErrnoException} */ (e).code === 'ENOENT') return false;
+    throw e;
+  }
+}
 
 /**
  * `--specs-dir` as a clean repository-relative path.
@@ -19,7 +31,8 @@ const exists = (path) => stat(path).then(() => true, () => false);
  */
 function specsPath(dir) {
   const p = posix.normalize(dir.replaceAll('\\', '/')).replace(/\/+$/, '');
-  if (p === '' || p === '.' || p.startsWith('/') || p === '..' || p.startsWith('../')) {
+  const first = p.split('/')[0];
+  if (dir.trim() === '' || p === '.' || p.startsWith('/') || first === '..' || first === '.git' || first === '.nyitl' || /[*?{}]/.test(p)) {
     throw new UsageError(`--specs-dir must be a path inside the repository, not ${JSON.stringify(dir)}`);
   }
   return p;
@@ -48,7 +61,8 @@ async function ensureIgnored(repoRoot) {
     if (/** @type {NodeJS.ErrnoException} */ (e).code === 'ENOENT') return '';
     throw e;
   });
-  const lines = text.split(/\r?\n/).map((l) => l.trim());
+  // Git ignores unescaped trailing spaces in a pattern, never leading ones.
+  const lines = text.split(/\r?\n/).map((l) => l.replace(/(?<!\\) +$/, ''));
   if (lines.some((l) => ['.nyitl', '.nyitl/', '/.nyitl', '/.nyitl/'].includes(l))) return false;
   await writeFile(path, `${text}${text === '' || text.endsWith('\n') ? '' : '\n'}.nyitl/\n`);
   return true;
@@ -97,8 +111,8 @@ export async function runInit({ repoRoot, force = false, specsDir = 'specs', has
       continue;
     }
     const text = fill(await readFile(new URL(template, TEMPLATES), 'utf8'), values);
-    await mkdir(dirname(path), { recursive: true });
-    await writeFile(path, text);
+    // A temp file renamed into place replaces a symbolic link instead of writing through it.
+    await writeFileAtomic(path, text);
     created.push(target);
   }
   if (await ensureIgnored(repoRoot)) created.push('.gitignore');
