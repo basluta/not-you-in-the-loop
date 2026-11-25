@@ -1243,7 +1243,7 @@ The fake auditors are **inlined** in the locked test file and written to each te
 **SPEC-001 contract (design §5.1 frontmatter, verbatim):**
 - `scope.allow`: `packages/core/src/gates/auditor.mjs`, `packages/core/src/auditor/**`, `tests/specs/SPEC-001/**`;
 - `scope.locked`: `tests/specs/SPEC-001/acceptance.test.mjs`;
-- `verify.test`: `node --test tests/specs/SPEC-000 tests/specs/SPEC-001`;
+- `verify.test`: `node --test tests/specs/SPEC-000 tests/specs/SPEC-001`; ruled during execution: Node 22 does not recurse into a directory given to `--test` (the command always fails), so the spec uses `node --test 'tests/specs/SPEC-000/**/*.test.mjs' 'tests/specs/SPEC-001/**/*.test.mjs'`;
 - budget: `8` / `400000` / `10`;
 - `commit {type: feat, scope: core}`.
 
