@@ -9,8 +9,8 @@ import {
 import { report, logTo } from '../options.mjs';
 
 /** @typedef {import('../options.mjs').Io} Io */
-/** @typedef {import('../../../core/src/types.mjs').State} State */
-/** @typedef {import('../../../core/src/types.mjs').IndexedSpec} IndexedSpec */
+/** @typedef {import('@nyitl/core/types').State} State */
+/** @typedef {import('@nyitl/core/types').IndexedSpec} IndexedSpec */
 /** @typedef {ReturnType<typeof createStore>} Store */
 
 /** The input ended before the session did. */
@@ -18,23 +18,49 @@ class EndOfInput extends Error {}
 
 /**
  * Questions answered one line each; lines typed ahead wait for their question.
+ * On a terminal readline edits the line. Ctrl-C ends the session through the
+ * normal path (the lock is released); a verdict being recorded finishes first.
  * @param {Io} io
  */
 function questions(io) {
-  const rl = createInterface({ input: io.stdin, crlfDelay: Infinity });
+  const rl = createInterface({ input: io.stdin, output: io.stdout, crlfDelay: Infinity });
   const lines = rl[Symbol.asyncIterator]();
+  let closed = false;
+  let interrupted = false;
+  rl.on('close', () => {
+    closed = true;
+  });
+  const stop = () => {
+    interrupted = true;
+    rl.close();
+  };
+  // On a terminal readline turns Ctrl-C into this event; otherwise the process gets it.
+  rl.on('SIGINT', stop);
+  process.on('SIGINT', stop);
   return {
+    get interrupted() {
+      return interrupted;
+    },
     /**
      * @param {string} prompt
      * @returns {Promise<string>}
      */
     async ask(prompt) {
-      io.stdout.write(prompt);
+      if (interrupted) throw new EndOfInput();
+      // Input that ended early still has its lines buffered: keep reading them.
+      if (closed) io.stdout.write(prompt);
+      else {
+        rl.setPrompt(prompt);
+        rl.prompt();
+      }
       const next = await lines.next();
       if (next.done) throw new EndOfInput();
       return next.value;
     },
-    close: () => rl.close(),
+    close() {
+      process.off('SIGINT', stop);
+      rl.close();
+    },
   };
 }
 
@@ -126,7 +152,9 @@ export async function runVerifySession({ cwd, specId, io }) {
       return { index, goal };
     };
     let { index, goal } = await load();
-    if (specId) {
+    // An explicit argument is a target even when it is empty.
+    const targeted = specId !== undefined;
+    if (targeted) {
       const problem = verificationProblem(index, goal, specId);
       if (problem) throw new VerifyRefusal(problem);
     }
@@ -134,10 +162,10 @@ export async function runVerifySession({ cwd, specId, io }) {
     const settled = new Set();
     for (;;) {
       const { eligible, waiting } = verificationCandidates(index, goal);
-      const next = eligible.find((id) => !settled.has(id) && (!specId || id === specId));
+      const next = eligible.find((id) => !settled.has(id) && (!targeted || id === specId));
       if (!next) {
-        if (!specId && settled.size === 0) io.stdout.write(eligible.length || waiting.length ? 'no spec can be verified yet\n' : 'nothing awaits verification\n');
-        if (!specId) for (const w of waiting) io.stdout.write(`waiting: ${w.id} needs ${w.blockedBy.join(', ')} to be done first\n`);
+        if (!targeted && settled.size === 0) io.stdout.write(eligible.length || waiting.length ? 'no spec can be verified yet\n' : 'nothing awaits verification\n');
+        if (!targeted) for (const w of waiting) io.stdout.write(`waiting: ${w.id} needs ${w.blockedBy.join(', ')} to be done first\n`);
         return 0;
       }
       io.stdout.write(await describeCandidate({ repo, store, state, spec: /** @type {IndexedSpec} */ (index.get(next)) }));
@@ -153,7 +181,7 @@ export async function runVerifySession({ cwd, specId, io }) {
       ({ index, goal } = await load());
     }
   } catch (e) {
-    if (e instanceof EndOfInput) return refuse('the input ended: nothing more was recorded');
+    if (e instanceof EndOfInput) return refuse(`${q.interrupted ? 'interrupted' : 'the input ended'}: nothing more was recorded`);
     if (e instanceof VerifyRefusal) return refuse(e.message);
     return report(io, userError(e));
   } finally {

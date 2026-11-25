@@ -8,4 +8,7 @@ const code = await main(process.argv.slice(2), {
   isTTY: Boolean(process.stdin.isTTY && process.stdout.isTTY),
   cwd: process.cwd(),
 });
+// Piped output is written asynchronously: wait for it, then exit even if a handle lingers.
+await new Promise((resolve) => process.stdout.write('', resolve));
+await new Promise((resolve) => process.stderr.write('', resolve));
 process.exit(code);

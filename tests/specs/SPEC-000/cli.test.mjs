@@ -12,6 +12,7 @@ import { makeProject } from '../../helpers/repo.mjs';
 import { specText } from '../../helpers/spec-text.mjs';
 import { createStore, newState, newSpecState } from '../../../packages/core/src/state-store.mjs';
 import { headSha } from '../../../packages/core/src/git.mjs';
+import { runGoal } from '../../../packages/core/src/goal-runner.mjs';
 import { main } from '../../../packages/cli/src/main.mjs';
 
 /** @typedef {import('../../helpers/repo.mjs').TestProject} TestProject */
@@ -74,7 +75,12 @@ test('unknown commands and flags exit 1 with usage', async () => {
       assert.match(err.text, /usage: nyitl/, argv.join(' '));
       assert.equal(out.text, '', argv.join(' '));
     }
-    for (const [argv, flag] of [[['run', '--max-iterations', 'many'], '--max-iterations'], [['resume', '--max-usd', '1e3'], '--max-usd']]) {
+    const huge = '9'.repeat(400);
+    for (const [argv, flag] of [
+      [['run', '--max-iterations', 'many'], '--max-iterations'], [['resume', '--max-usd', '1e3'], '--max-usd'],
+      [['run', '--max-iterations', '0'], '--max-iterations'], [['run', '--max-usd', '0.00'], '--max-usd'],
+      [['run', '--max-usd', huge], '--max-usd'], [['resume', '--max-iterations', '9'.repeat(20)], '--max-iterations'],
+    ]) {
       const { io, err } = scriptedIo(dir);
       assert.equal(await main(argv, io), 1);
       assert.match(err.text, new RegExp(flag));
@@ -82,6 +88,9 @@ test('unknown commands and flags exit 1 with usage', async () => {
     const help = scriptedIo(dir);
     assert.equal(await main(['--help'], help.io), 0);
     assert.match(help.out.text, /usage: nyitl/);
+    const ver = scriptedIo(dir);
+    assert.equal(await main(['--version'], ver.io), 0);
+    assert.equal(ver.out.text, '0.1.0\n');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -96,6 +105,9 @@ test('stub commands name their spec', async () => {
       assert.equal(err.text, `nyitl ${cmd} is not implemented yet, see ${spec}\n`);
       assert.equal(out.text, '');
     }
+    const flagged = scriptedIo(dir);
+    assert.equal(await main(['ui', '--port', '3000', 'extra'], flagged.io), 1);
+    assert.equal(flagged.err.text, 'nyitl ui is not implemented yet, see SPEC-005\n', 'flags do not hide the stub message');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -127,6 +139,53 @@ test('status --json lists specs awaiting verification', async () => {
     assert.equal(await main(['status'], human.io), 0);
     assert.match(human.out.text, /GOAL-test/);
     assert.match(human.out.text, /awaiting verification: SPEC-001 \(run nyitl verify\)/);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('status without a goal, outside a repository and with a corrupt state', async () => {
+  const dir = await plainDir();
+  const p = await makeProject({ specs: [specText()], scenario: { iterations: [[]] } });
+  try {
+    for (const cwd of [dir, p.dir]) {
+      const { io, out } = scriptedIo(cwd);
+      assert.equal(await main(['status'], io), 0, cwd);
+      assert.match(out.text, /no goal has run here yet/);
+    }
+    await mkdir(join(p.dir, '.nyitl'), { recursive: true });
+    await writeFile(join(p.dir, '.nyitl', 'state.json'), '{"version": 1, "goal');
+    const { io, err } = scriptedIo(p.dir);
+    assert.equal(await main(['status'], io), 1, 'an unexpected error is an exit code, not a crash');
+    assert.match(err.text, /state\.json is not valid JSON/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await p.cleanup();
+  }
+});
+
+test('run and resume forward their options; pause without a runner exits 1', async () => {
+  const p = await makeProject({ specs: [specText({ allow: ['src/**'], verifyTest: OK })], scenario: { iterations: [[{ write: 'src/value.txt', content: 'no' }], [{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    const dry = scriptedIo(p.dir);
+    assert.equal(await main(['run', '--dry-run', '--spec', 'SPEC-001', '--max-iterations', '3', '--max-usd', '2.5', '--adapter', 'command'], dry.io), 0, dry.err.text);
+    assert.match(dry.out.text, /SPEC-001 budget: max_iterations=3/);
+    assert.match(dry.out.text, /goal budget: max_tokens=unlimited max_usd=2\.5/);
+    const pause = scriptedIo(p.dir);
+    assert.equal(await main(['pause'], pause.io), 1);
+    assert.match(pause.err.text, /nothing to pause/);
+    const run = scriptedIo(p.dir);
+    assert.equal(await main(['run', '--max-iterations', '1'], run.io), 2, run.err.text);
+    const s = /** @type {State} */ (await createStore(p.dir).readState());
+    s.breakerReason = 'tamper';
+    await createStore(p.dir).writeState(s);
+    const noAck = scriptedIo(p.dir);
+    assert.equal(await main(['resume', '--max-iterations', '4'], noAck.io), 1);
+    assert.match(noAck.err.text, /--ack-tamper/);
+    const resumed = scriptedIo(p.dir);
+    assert.equal(await main(['resume', '--ack-tamper', '--max-iterations', '4', '--max-usd', '9'], resumed.io), 4, resumed.err.text);
+    const after = /** @type {State} */ (await createStore(p.dir).readState());
+    assert.deepEqual([after.runOptions.maxIterations, after.runOptions.maxUsd], [4, 9]);
   } finally {
     await p.cleanup();
   }
@@ -173,6 +232,9 @@ test('verify <spec-id> refuses specs outside the goal, not built, or with depend
     }
     assert.equal(await headSha(p.dir), head);
     assert.equal(existsSync(join(p.dir, '.nyitl', 'run.lock')), false, 'the lock is released');
+    const empty = scriptedIo(p.dir, { input: 'pass\n\ny\n' });
+    assert.equal(await main(['verify', ''], empty.io), 1, 'an empty spec id is still a target');
+    assert.match(empty.err.text, /"" is not in the goal|is not in the goal/);
     const one = scriptedIo(p.dir, { input: 'pass\n\ny\n' });
     assert.equal(await main(['verify', 'SPEC-001'], one.io), 0, one.err.text);
     assert.equal(await statusOf(p, 'SPEC-001'), 'done');
@@ -216,6 +278,54 @@ test('scripted verify session: pass with confirmation, empty fail note re-asked,
   }
 });
 
+test('verify shows the real final commit, the round figures and the last receipt', async () => {
+  const p = await makeProject({ specs: [specText({ allow: ['src/**'], verifyTest: OK })], scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    assert.equal((await runGoal({ cwd: p.dir, log: () => {} })).exitCode, 4);
+    const store = createStore(p.dir);
+    const built = /** @type {string} */ ((/** @type {State} */ (await store.readState())).specs['SPEC-001'].builtCommit);
+    for (const drop of [false, true]) {
+      if (drop) {
+        const s = /** @type {State} */ (await store.readState());
+        s.specs['SPEC-001'].builtCommit = null;
+        await store.writeState(s);
+      }
+      const { io, out, err } = scriptedIo(p.dir, { input: 'skip\n' });
+      assert.equal(await main(['verify'], io), 0, err.text);
+      assert.ok(out.text.includes(`final commit: ${built.slice(0, 12)} feat: demo feature`), `${drop ? 'found in git' : 'from the state'}: ${out.text}`);
+      assert.match(out.text, /machine work: round 1, 1 iterations, \d+ tokens, \$\d+\.\d\d/);
+      assert.match(out.text, /last receipt: scope pass, .*test pass/);
+    }
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('Ctrl-C at a verify prompt ends the session and releases the lock', async () => {
+  const p = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
+  try {
+    const stdin = new PassThrough();
+    const out = { text: '' };
+    const err = { text: '' };
+    /** @param {{text: string}} sink */
+    const collect = (sink) => new Writable({ write(chunk, _enc, cb) { sink.text += String(chunk); cb(); } });
+    const session = main(['verify'], { stdin, stdout: collect(out), stderr: collect(err), isTTY: true, cwd: p.dir });
+    for (let i = 0; i < 400 && !out.text.includes('pass, fail or skip'); i++) await sleep(25);
+    assert.ok(out.text.includes('pass, fail or skip'), 'the session is waiting for an answer');
+    assert.ok(existsSync(join(p.dir, '.nyitl', 'run.lock')));
+    process.emit('SIGINT');
+    const timeout = sleep(5000).then(() => 'still waiting');
+    const code = await Promise.race([session, timeout]);
+    stdin.end();
+    assert.equal(code, 1);
+    assert.match(err.text, /interrupted: nothing more was recorded/);
+    assert.equal(existsSync(join(p.dir, '.nyitl', 'run.lock')), false);
+    assert.equal(process.listenerCount('SIGINT'), 0, 'the handler is removed');
+  } finally {
+    await p.cleanup();
+  }
+});
+
 test('verify stops without recording when the input ends', async () => {
   const p = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
   try {
@@ -230,19 +340,30 @@ test('verify stops without recording when the input ends', async () => {
   }
 });
 
-test('SIGINT during run pauses with exit 3', async () => {
-  const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
-  const started = join(probeDir, 'started');
-  const p = await makeProject({ specs: [specText({ allow: ['src/**'], verifyTest: OK })], scenario: { iterations: [[{ savePrompt: started }, { sleepMs: 20000 }]] } });
-  try {
-    const child = spawn(process.execPath, [BIN, 'run'], { cwd: p.dir, stdio: 'ignore' });
-    const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve(code ?? signal)));
-    await waitFor(started);
-    child.kill('SIGINT');
-    assert.equal(await exited, 3);
-    assert.equal(/** @type {State} */ (await createStore(p.dir).readState()).status, 'paused');
-  } finally {
-    await p.cleanup();
-    await rm(probeDir, { recursive: true, force: true });
-  }
-});
+for (const command of ['run', 'resume']) {
+  test(`SIGINT during ${command} pauses with exit 3`, async () => {
+    const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
+    const started = join(probeDir, 'started');
+    const p = await makeProject({ specs: [specText({ allow: ['src/**'], verifyTest: OK })], scenario: { iterations: [[{ savePrompt: started }, { sleepMs: 20000 }]] } });
+    /** @type {import('node:child_process').ChildProcess|undefined} */
+    let child;
+    try {
+      if (command === 'resume') {
+        const state = newState({ goalId: 'GOAL-test', branch: 'main', runOptions: { goalPath: 'specs/GOAL.json', targetSpec: null, adapter: null, maxIterations: null, maxUsd: null } });
+        state.status = 'paused';
+        await createStore(p.dir).writeState(state);
+      }
+      child = spawn(process.execPath, [BIN, command], { cwd: p.dir, stdio: 'ignore' });
+      const running = child;
+      const exited = new Promise((resolve) => running.on('exit', (code, signal) => resolve(code ?? signal)));
+      await waitFor(started);
+      child.kill('SIGINT');
+      assert.equal(await exited, 3);
+      assert.equal(/** @type {State} */ (await createStore(p.dir).readState()).status, 'paused');
+    } finally {
+      if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await p.cleanup();
+      await rm(probeDir, { recursive: true, force: true });
+    }
+  });
+}

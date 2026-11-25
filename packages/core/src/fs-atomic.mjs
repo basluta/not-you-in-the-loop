@@ -40,7 +40,8 @@ export async function writeJsonAtomic(path, value) {
 }
 
 /**
- * The parsed JSON at `path`, or null when the file does not exist.
+ * The parsed JSON at `path`, or null when the file does not exist. A parse
+ * error names the file.
  * @param {string} path
  * @returns {Promise<any|null>}
  */
@@ -52,5 +53,9 @@ export async function readJsonOrNull(path) {
     if (/** @type {NodeJS.ErrnoException} */ (e).code === 'ENOENT') return null;
     throw e;
   }
-  return JSON.parse(text);
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw new SyntaxError(`${path} is not valid JSON: ${/** @type {Error} */ (e).message}`);
+  }
 }

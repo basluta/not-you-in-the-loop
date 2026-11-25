@@ -8,7 +8,8 @@
     "node": ">=22"
   },
   "exports": {
-    ".": "./src/index.mjs"
+    ".": "./src/index.mjs",
+    "./types": "./src/types.mjs"
   },
   "dependencies": {
     "yaml": "2.9.1"

@@ -30,10 +30,11 @@ export function numberOption(values, flag) {
   const raw = values[flag];
   if (raw === undefined) return null;
   const integer = flag === 'max-iterations';
-  if (typeof raw !== 'string' || !(integer ? /^\d+$/ : /^\d+(\.\d+)?$/).test(raw)) {
+  const n = typeof raw === 'string' && (integer ? /^\d+$/ : /^\d+(\.\d+)?$/).test(raw) ? Number(raw) : NaN;
+  if (!(n > 0) || !Number.isFinite(n) || (integer && !Number.isSafeInteger(n))) {
     throw new UsageError(`--${flag} must be a positive ${integer ? 'integer' : 'number'}, not ${JSON.stringify(raw)}`);
   }
-  return Number(raw);
+  return n;
 }
 
 /**

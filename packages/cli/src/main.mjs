@@ -47,7 +47,6 @@ const COMMANDS = {
   resume: { options: { 'ack-tamper': { type: 'boolean' }, ...BUDGET_OPTIONS }, positionals: 0, run: (values, _p, io) => resumeCommand(values, io) },
   status: { options: { json: { type: 'boolean' } }, positionals: 0, run: (values, _p, io) => statusCommand(values, io) },
   verify: { options: {}, positionals: 1, run: (_v, positionals, io) => runVerifySession({ cwd: io.cwd, specId: positionals[0], io }) },
-  ...Object.fromEntries(Object.keys(STUBS).map((name) => [name, { options: {}, positionals: 0, run: async (/** @type {Values} */ _v, /** @type {string[]} */ _p, /** @type {Io} */ io) => stubCommand(name, io) }])),
 };
 
 /**
@@ -77,6 +76,8 @@ export async function main(argv, io) {
   }
   const [name, ...rest] = argv;
   if (!name) return usageError(io, 'no command given');
+  // A stub names its spec whatever flags it is given.
+  if (Object.hasOwn(STUBS, name)) return stubCommand(name, io);
   const command = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : null;
   if (!command) return usageError(io, `unknown command ${JSON.stringify(name)}`);
   try {
@@ -86,6 +87,8 @@ export async function main(argv, io) {
   } catch (e) {
     const code = /** @type {{code?: unknown}} */ (e).code;
     if (e instanceof UsageError || (typeof code === 'string' && code.startsWith('ERR_PARSE_ARGS'))) return usageError(io, /** @type {Error} */ (e).message);
-    throw e;
+    // Anything else is an exit code too, never an unhandled rejection; the stack helps a bug report.
+    io.stderr.write(`nyitl: unexpected error: ${e instanceof Error ? e.stack ?? e.message : String(e)}\n`);
+    return 1;
   }
 }
