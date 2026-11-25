@@ -8,6 +8,7 @@ import { resumeCommand } from './commands/resume.mjs';
 import { statusCommand } from './commands/status.mjs';
 import { runVerifySession } from './commands/verify.mjs';
 import { STUBS, stubCommand } from './commands/stubs.mjs';
+import { initCommand } from './commands/init.mjs';
 import { UsageError } from './options.mjs';
 
 /** @typedef {import('./options.mjs').Io} Io */
@@ -15,6 +16,7 @@ import { UsageError } from './options.mjs';
 
 export const USAGE = `usage: nyitl <command> [options]
 
+  init [--force] [--specs-dir <path>]
   run [--goal <path>] [--spec <id>] [--adapter <name>] [--max-iterations <n>] [--max-usd <x>] [--dry-run]
   pause
   resume [--ack-tamper] [--max-iterations <n>] [--max-usd <x>]
@@ -35,6 +37,7 @@ const BUDGET_OPTIONS = /** @type {const} */ ({ 'max-iterations': { type: 'string
 
 /** @type {Record<string, Command>} */
 const COMMANDS = {
+  init: { options: { force: { type: 'boolean' }, 'specs-dir': { type: 'string' } }, positionals: 0, run: (values, _p, io) => initCommand(values, io) },
   run: {
     options: { goal: { type: 'string' }, spec: { type: 'string' }, adapter: { type: 'string' }, ...BUDGET_OPTIONS, 'dry-run': { type: 'boolean' } },
     positionals: 0,

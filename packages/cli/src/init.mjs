@@ -1,0 +1,111 @@
+// `nyitl init` (design §5.12): writes the project files from the templates,
+// filled from a scan of the repository. It never overwrites a file without
+// `force`, and adds `.nyitl/` to .gitignore once.
+import { readFile, writeFile, mkdir, stat } from 'node:fs/promises';
+import { join, dirname, posix } from 'node:path';
+import { scanProject } from '@nyitl/core';
+import { UsageError } from './options.mjs';
+
+const TEMPLATES = new URL('../templates/', import.meta.url);
+const BUILDERS = /** @type {const} */ (['claude', 'codex', 'agy']);
+
+/** @param {string} path */
+const exists = (path) => stat(path).then(() => true, () => false);
+
+/**
+ * `--specs-dir` as a clean repository-relative path.
+ * @param {string} dir
+ * @returns {string}
+ */
+function specsPath(dir) {
+  const p = posix.normalize(dir.replaceAll('\\', '/')).replace(/\/+$/, '');
+  if (p === '' || p === '.' || p.startsWith('/') || p === '..' || p.startsWith('../')) {
+    throw new UsageError(`--specs-dir must be a path inside the repository, not ${JSON.stringify(dir)}`);
+  }
+  return p;
+}
+
+/**
+ * Replaces every `{{name}}`; a placeholder without a value is a template bug.
+ * @param {string} text
+ * @param {Record<string, string>} values
+ */
+function fill(text, values) {
+  return text.replace(/\{\{(\w+)\}\}/g, (_, name) => {
+    if (!Object.hasOwn(values, name)) throw new Error(`template placeholder {{${name}}} has no value`);
+    return values[name];
+  });
+}
+
+/**
+ * Appends `.nyitl/` to .gitignore unless an entry already ignores it.
+ * @param {string} repoRoot
+ * @returns {Promise<boolean>} true when the file changed
+ */
+async function ensureIgnored(repoRoot) {
+  const path = join(repoRoot, '.gitignore');
+  const text = await readFile(path, 'utf8').catch((e) => {
+    if (/** @type {NodeJS.ErrnoException} */ (e).code === 'ENOENT') return '';
+    throw e;
+  });
+  const lines = text.split(/\r?\n/).map((l) => l.trim());
+  if (lines.some((l) => ['.nyitl', '.nyitl/', '/.nyitl', '/.nyitl/'].includes(l))) return false;
+  await writeFile(path, `${text}${text === '' || text.endsWith('\n') ? '' : '\n'}.nyitl/\n`);
+  return true;
+}
+
+/**
+ * @param {{repoRoot: string, force?: boolean, specsDir?: string, hasCommand?: (name: string) => Promise<boolean>}} args
+ *   `hasCommand` replaces the PATH lookup of the AI CLIs.
+ * @returns {Promise<{created: string[], skipped: string[], reminders: string[]}>}
+ */
+export async function runInit({ repoRoot, force = false, specsDir = 'specs', hasCommand }) {
+  const specs = specsPath(specsDir);
+  const scan = await scanProject(repoRoot, hasCommand ? { hasCommand } : {});
+  const builder = BUILDERS.find((name) => scan.clis[name]);
+  const j = JSON.stringify;
+  const values = {
+    builder: j(builder ?? 'claude'),
+    specs: j(specs),
+    contextFiles: j(scan.contextFiles),
+    tamperWatch: j(scan.hooks.tamperWatch),
+    verify: [
+      scan.verify.test ? `    test: ${j(scan.verify.test)},` : '    // test: no test command was found; set one before nyitl run',
+      scan.verify.typecheck ? `    typecheck: ${j(scan.verify.typecheck)},` : '    // typecheck: optional, and none was found',
+    ].join('\n'),
+    projectRules: scan.contextFiles.length
+      ? `Follow the project's own rules in ${scan.contextFiles.map((f) => `\`${f}\``).join(' and ')}. nyitl adds them to every prompt (\`context.files\` in \`nyitl.config.mjs\`), so they are referenced here, not copied.`
+      : 'This repository has no agent rule files (`AGENTS.md`, `CLAUDE.md`) yet: write its rules here.',
+  };
+  /** @type {[string, string][]} target, template */
+  const files = [
+    ['nyitl.config.mjs', 'nyitl.config.mjs.tpl'],
+    [`${specs}/constitution.md`, 'constitution.md'],
+    [`${specs}/SPEC-001.md`, 'SPEC-001.md'],
+    [`${specs}/GOAL.json`, 'GOAL.json'],
+    [`${specs}/personas/example.md`, 'personas/example.md'],
+    [`${specs}/skills/goal-planner.skill.md`, 'skills/goal-planner.skill.md'],
+  ];
+  /** @type {string[]} */
+  const created = [];
+  /** @type {string[]} */
+  const skipped = [];
+  for (const [target, template] of files) {
+    const path = join(repoRoot, target);
+    if (!force && (await exists(path))) {
+      skipped.push(target);
+      continue;
+    }
+    const text = fill(await readFile(new URL(template, TEMPLATES), 'utf8'), values);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, text);
+    created.push(target);
+  }
+  if (await ensureIgnored(repoRoot)) created.push('.gitignore');
+
+  const reminders = [...scan.warnings];
+  if (!builder) reminders.push('no builder CLI (claude, codex or agy) was found on PATH: install one, or set builder.adapter in nyitl.config.mjs');
+  reminders.push(`${specs}/SPEC-001.md is a draft: write its requirements, its scope and, in your own words, its human verification objective before setting it ready`);
+  reminders.push('commit the generated files before nyitl run');
+  return { created, skipped, reminders };
+}

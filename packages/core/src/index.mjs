@@ -41,6 +41,7 @@ export { sharedStartup } from './startup.mjs';
 export {
   runGoal, goalStatus, loadProject, userError, reconcileStartup, applyUsage, runSpecs, checkSpecBudget, checkGoalBudget, updateStall, pauseGoal, resumeGoal,
 } from './goal-runner.mjs';
+export { scanProject } from './init-scanner.mjs';
 export {
   VerifyRefusal, checkVerifyPreconditions, verificationCandidates, verificationProblem, recordVerdict, reconcileVerifying, findBuiltCommit,
 } from './verification.mjs';
