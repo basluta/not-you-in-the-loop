@@ -1,0 +1,51 @@
+---
+id: SPEC-008
+title: Plugin registry and ESM plugin loader
+kind: task
+status: draft
+depends_on: ["SPEC-007"]
+context_files: []
+commit:
+  type: feat
+  scope: core
+scope:
+  allow:
+    - "packages/core/src/plugins/registry.mjs"
+    - "packages/core/src/plugins/loader.mjs"
+    - "packages/core/src/adapters/index.mjs"
+    - "packages/core/src/index.mjs"
+    - "packages/core/src/types.mjs"
+    - "tests/specs/SPEC-008/**"
+  deny: []
+  locked:
+    - "tests/specs/SPEC-008/acceptance.test.mjs"
+verify:
+  test: "node --test 'tests/specs/SPEC-000/**/*.test.mjs' 'tests/specs/SPEC-007/**/*.test.mjs' 'tests/specs/SPEC-008/**/*.test.mjs'"
+  typecheck: "npm run typecheck"
+budget:
+  max_iterations: 8
+---
+
+# SPEC-008 — Plugin registry and ESM plugin loader
+
+Design: `docs/superpowers/specs/2026-11-24-plugin-extension-system-design.md`, sections 4 and 9.
+
+## Requirements
+
+- **REQ-008-01** THE SYSTEM SHALL provide `createPluginRegistry()` with `registerAdapter`, `registerDecisionProvider`, `registerGate`, `registerCompressor`, `registerStallDetector`, `registerHook` and `snapshot`.
+- **REQ-008-02** IF a plugin registers a name already registered in the same capability, THEN THE SYSTEM SHALL raise a ConfigError naming the plugin and the capability.
+- **REQ-008-03** IF a plugin registers the adapter name `claude`, `codex`, `agy` or `command`, or the gate name `scope`, `builder`, `db`, `test`, `verify-side-effects` or `auditor`, THEN THE SYSTEM SHALL raise a ConfigError.
+- **REQ-008-04** IF a registered gate declares a `phase` other than `post-test` or `pre-auditor`, THEN THE SYSTEM SHALL raise a ConfigError; a gate without `phase` SHALL be treated as `post-test`.
+- **REQ-008-05** WHEN `getAdapter(name, options, extraAdapters)` is called, THE SYSTEM SHALL resolve built-in adapters first and plugin adapters second.
+- **REQ-008-06** THE SYSTEM SHALL accept as plugin entries an inline plugin object and a module path that is relative to the repository root or absolute, and SHALL raise a ConfigError for a bare package specifier.
+- **REQ-008-07** WHEN a plugin module is loaded, THE SYSTEM SHALL import a fresh module instance, accept a default export that is a plugin object or a function returning one, and await its `setup(registry, options)`.
+- **REQ-008-08** IF a plugin's `apiVersion` is not `1`, THEN THE SYSTEM SHALL raise a ConfigError.
+- **REQ-008-09** IF a plugin marked `optional: true` cannot be loaded, THEN THE SYSTEM SHALL record a warning in the runtime's `warnings` and continue without it.
+- **REQ-008-10** WHEN `loadPlugins(config, { repoRoot, signal })` returns, THE SYSTEM SHALL expose the adapters, the gates split into `postTest` and `preAuditor`, the active log and diff compressors, the active decision provider, the stall detectors, the hooks, the warnings and a `dispose()` function.
+- **REQ-008-11** IF `config.decision.provider` names a provider no plugin registered, THEN THE SYSTEM SHALL raise a ConfigError.
+- **REQ-008-12** THE SYSTEM SHALL select the compressor named in `config.compressors.log` and `config.compressors.diff`, or else the last registered compressor that implements the method.
+- **REQ-008-13** IF loading fails after some plugins were loaded, THEN THE SYSTEM SHALL dispose of the loaded plugins before raising the error.
+
+## Human verification
+
+**Objective:** TODO(human)

@@ -1,0 +1,10 @@
+{
+  "id": "GOAL-bootstrap",
+  "title": "Complete nyitl beyond the hand-built core",
+  "budget": { "max_tokens": 5000000, "max_usd": 50 },
+  "specs": [
+    "SPEC-001", "SPEC-002", "SPEC-003", "SPEC-004", "SPEC-005", "SPEC-006",
+    "SPEC-007", "SPEC-008", "SPEC-009", "SPEC-010", "SPEC-011", "SPEC-012",
+    "SPEC-013", "SPEC-014", "SPEC-015", "SPEC-016", "SPEC-017"
+  ]
+}

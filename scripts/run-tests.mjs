@@ -1,8 +1,38 @@
-// npm test: run the SPEC-000 suite. Task 21 adds the suites of `built` and `done` specs.
+// npm test: run the SPEC-000 suite plus the suites of every `built` or `done`
+// task spec. The locked tests of a `ready`, unimplemented spec never break it.
 // Node 22 does not recurse into a directory given to --test, so each suite is a glob.
 import { spawnSync } from 'node:child_process';
+import { readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { loadSpecIndex } from '../packages/core/src/spec-index.mjs';
 
-const root = fileURLToPath(new URL('..', import.meta.url));
-const r = spawnSync(process.execPath, ['--test', 'tests/specs/SPEC-000/**/*.test.mjs'], { cwd: root, stdio: 'inherit' });
-process.exit(r.status ?? 1);
+/** @typedef {import('../packages/core/src/types.mjs').IndexedSpec} IndexedSpec */
+
+const MASTER_SUITE = 'tests/specs/SPEC-000';
+
+/**
+ * The suites `npm test` runs: SPEC-000's, then `tests/specs/<id>` for every
+ * `built` or `done` task spec whose directory exists, in ID order.
+ * @param {Map<string, IndexedSpec>} index
+ * @param {string[]} existingDirs repo-relative suite directories, e.g. `tests/specs/SPEC-001`
+ * @returns {string[]}
+ */
+export function selectSuites(index, existingDirs) {
+  const existing = new Set(existingDirs);
+  const suites = [MASTER_SUITE];
+  for (const id of [...index.keys()].sort()) {
+    const fm = /** @type {IndexedSpec} */ (index.get(id)).parsed.frontmatter;
+    const dir = `tests/specs/${id}`;
+    if (fm.kind === 'task' && (fm.status === 'built' || fm.status === 'done') && existing.has(dir)) suites.push(dir);
+  }
+  return suites;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const entries = await readdir(new URL('../tests/specs/', import.meta.url), { withFileTypes: true });
+  const dirs = entries.filter((e) => e.isDirectory()).map((e) => `tests/specs/${e.name}`);
+  const suites = selectSuites(await loadSpecIndex(root, 'specs'), dirs);
+  const r = spawnSync(process.execPath, ['--test', ...suites.map((s) => `${s}/**/*.test.mjs`)], { cwd: root, stdio: 'inherit' });
+  process.exit(r.status ?? 1);
+}
