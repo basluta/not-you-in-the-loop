@@ -274,3 +274,19 @@ test('adapters forward cwd and timeouts and clean their temp files on failure', 
     assert.equal(existsSync(join(cwd, '.nyitl', 'tmp')) ? (await readdir(join(cwd, '.nyitl', 'tmp'))).length : 0, 0);
   });
 });
+
+test('the command adapter reads its result and usage from the full stdout, not the tail', async () => {
+  const { getAdapter } = await import('../../../packages/core/src/adapters/index.mjs');
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-command-big-')));
+  try {
+    const script = "process.stdout.write('FIRST LINE\\n' + 'x'.repeat(200 * 1024) + '\\n' + JSON.stringify({ nyitlUsage: { inputTokens: 7, outputTokens: 3 } }) + '\\n')";
+    const r = await getAdapter('command', { argv: [node, '-e', script] }).run({ prompt: '', cwd: dir, signal: new AbortController().signal, timeoutMs: 30000, verifyCommands: [] });
+    assert.equal(r.exitCode, 0);
+    assert.ok(r.resultText.startsWith('FIRST LINE\n'), 'resultText starts at the beginning of stdout');
+    assert.ok(!r.resultText.includes('nyitlUsage'), 'the usage line is stripped');
+    assert.equal(r.usage.inputTokens, 7);
+    assert.equal(r.usage.outputTokens, 3);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

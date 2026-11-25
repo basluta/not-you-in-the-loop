@@ -285,3 +285,11 @@ test('global deny handles custom paths, duplicates and an empty goal path', asyn
   assert.deepEqual(deny, ['docs/constitution.md', 'specs/**', 'goals/GOAL.json', 'nyitl.config.mjs', 'AGENTS.md', '.nyitl/**', '.git/**']);
   assert.ok(!globalDeny({ config, goalPath: '', spec: indexed() }).includes(''));
 });
+
+test('context.files must be concrete files, not globs', async () => {
+  const { resolveConfig } = await import('../../../packages/core/src/config.mjs');
+  for (const bad of ['docs/*.md', 'rules/**', 'AGENT?.md']) {
+    assert.throws(() => resolveConfig({ context: { files: [bad] } }), ConfigError, bad);
+  }
+  assert.deepEqual(resolveConfig({ context: { files: ['AGENTS.md', 'docs/rules.md'] } }).context.files, ['AGENTS.md', 'docs/rules.md']);
+});

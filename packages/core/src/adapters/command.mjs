@@ -1,9 +1,8 @@
 // The `command` adapter: an argv array run without a shell (design §5.3).
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { runProcess } from '../process.mjs';
 import { ConfigError } from '../config.mjs';
-import { parseNyitlUsage, stripNyitlUsage, tmpFile } from './usage.mjs';
+import { parseNyitlUsage, stripNyitlUsage, tmpFile, runCaptured } from './usage.mjs';
 
 /** @typedef {import('../types.mjs').Adapter} Adapter */
 
@@ -30,19 +29,15 @@ export function commandAdapter(options) {
           await writeFile(promptFile, input.prompt);
         }
         const finalArgv = promptFile ? argv.map((a) => a.replaceAll('{promptFile}', () => promptFile)) : argv;
-        const r = await runProcess(finalArgv, {
-          cwd: input.cwd,
-          input: promptFile ? '' : input.prompt,
-          signal: input.signal,
-          timeoutMs: input.timeoutMs,
-        });
+        // The full stdout, never the tail: a long result keeps its beginning and its usage line.
+        const { proc, stdout } = await runCaptured(finalArgv, input, promptFile ? '' : input.prompt);
         return {
-          exitCode: r.exitCode,
-          timedOut: r.timedOut,
-          stdoutTail: r.stdoutTail,
-          stderrTail: r.stderrTail,
-          usage: parseNyitlUsage(r.stdoutTail),
-          resultText: stripNyitlUsage(r.stdoutTail),
+          exitCode: proc.exitCode,
+          timedOut: proc.timedOut,
+          stdoutTail: proc.stdoutTail,
+          stderrTail: proc.stderrTail,
+          usage: parseNyitlUsage(stdout),
+          resultText: stripNyitlUsage(stdout),
         };
       } finally {
         if (promptFile) await rm(promptFile, { force: true });

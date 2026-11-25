@@ -416,3 +416,20 @@ test('preflight never creates .nyitl, and squashBase takes the newest hand commi
     await p.cleanup();
   }
 });
+
+test('an unexpected error before the closure commit rolls back to the pre-close checkpoint', async () => {
+  const c = await closable();
+  try {
+    const broken = { ...c.spec, path: 'specs/MISSING.md' };
+    const err = await closeSpec({ repo: c.p.dir, store: c.store, config: c.config, state: c.state, spec: broken, iteration: 2, receipt: passingReceipt('2') }).catch((e) => e);
+    assert.ok(err instanceof Error, 'the error still surfaces');
+    const checkpoint = await c.p.git('rev-parse', 'refs/nyitl/checkpoints/SPEC-001/iter-2');
+    assert.equal(await headSha(c.p.dir), checkpoint, 'HEAD is back at the pre-close checkpoint');
+    assert.equal(await isClean(c.p.dir), true);
+    assert.equal(existsSync(join(c.p.dir, 'src/two.txt')), true, 'the work is kept');
+    assert.equal(c.state.closing, null);
+    assert.equal((await c.store.readState())?.closing, null);
+  } finally {
+    await c.p.cleanup();
+  }
+});

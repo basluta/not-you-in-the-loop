@@ -181,7 +181,8 @@ export function resolveConfig(raw) {
   const constitution = pathsRaw.constitution === undefined ? `${specs}/constitution.md` : relPath(pathsRaw.constitution, 'paths.constitution');
 
   const contextRaw = section(c.context, 'context', ['files']);
-  const context = { files: stringList(contextRaw.files, 'context.files', true) };
+  // Context files are read into every prompt, so they are concrete paths, never globs.
+  const context = { files: stringList(contextRaw.files, 'context.files', false).map((f, i) => relPath(f, `context.files[${i}]`)) };
 
   const verifyRaw = section(c.verify, 'verify', ['test', 'typecheck', 'timeout_ms']);
   /** @type {ResolvedConfig['verify']} */

@@ -203,6 +203,7 @@ export async function closeSpec({ repo, store, config, state, spec, iteration, r
     return { outcome, receipt: failed, output };
   };
 
+  let committed = false;
   try {
     // 2. Squash from the newest commit made by hand (or the base).
     const base = await squashBase(repo, baseSha);
@@ -234,6 +235,7 @@ export async function closeSpec({ repo, store, config, state, spec, iteration, r
     // prepare-commit-msg (which could edit the checked message) and post-commit twice.
     const commit = await git(repo, ['-c', 'core.hooksPath=/dev/null', 'commit', '--no-verify', '-q', '--cleanup=verbatim', '-F', msgFile, ...signArgs(config)], { allowFail: true });
     if (commit.code !== 0) return await failWith('fatal', 'git commit failed (signing?)', `${commit.stdout}${commit.stderr}`);
+    committed = true;
     const finalCommit = /** @type {string} */ (await headSha(repo));
 
     // 6. post-commit is informational.
@@ -243,6 +245,15 @@ export async function closeSpec({ repo, store, config, state, spec, iteration, r
     // 7. Receipt, state, onSpecBuilt.
     await finishClosure({ store, config, state, specId: spec.id, receipt: passing, finalCommit });
     return { outcome: 'built', receipt: passing, output: '' };
+  } catch (e) {
+    // An unexpected error before the commit must not strand the squash: go back
+    // to the pre-close checkpoint, so nothing is lost and `run` can retry.
+    if (!committed) {
+      await rollBack(repo, preCloseHead);
+      state.closing = null;
+      await store.writeState(state);
+    }
+    throw e;
   } finally {
     await rm(msgFile, { force: true });
   }
