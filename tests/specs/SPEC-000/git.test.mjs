@@ -282,7 +282,10 @@ test('diffs report symlink type changes, case-only renames and tab-led names', a
     assert.ok(paths.includes('T:link.txt'), paths.join(','));
     assert.ok(d.files.some((f) => f.path === 'readme.md'), 'the new case appears');
     assert.ok(paths.includes('A:\tlead.txt'), paths.join(','));
-    assert.equal(d.insertions, 5);
+    // link.txt +1, \tlead.txt +1, z.txt +2; the case-only rename adds one more
+    // line where the filesystem folds case (an add) and none where it does not (R100).
+    const folds = (await repo.git('config', '--bool', 'core.ignorecase').catch(() => 'false')) === 'true';
+    assert.equal(d.insertions, folds ? 5 : 4);
   } finally {
     await repo.cleanup();
   }

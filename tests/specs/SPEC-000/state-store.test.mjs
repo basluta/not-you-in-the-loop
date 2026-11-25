@@ -184,7 +184,8 @@ test('active iteration round-trips and clears', async () => {
 
 test('isPidAlive: EPERM is alive, non-positive and out-of-range pids are not', () => {
   assert.equal(isPidAlive(1), true, 'pid 1 belongs to root: EPERM means alive');
-  for (const pid of [0, -1, 2 ** 32, 1.5, Number.NaN]) assert.equal(isPidAlive(pid), false, String(pid));
+  // 2 ** 31 and 2 ** 32 - 1 wrap to negative pids in kill(2): -1 would signal every process.
+  for (const pid of [0, -1, 2 ** 31, 2 ** 32 - 1, 2 ** 32, 1.5, Number.NaN]) assert.equal(isPidAlive(pid), false, String(pid));
 });
 
 test('a corrupt, empty or out-of-range lock is taken over without leftovers', async () => {

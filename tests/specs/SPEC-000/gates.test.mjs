@@ -230,7 +230,7 @@ test('locked files replaced by a directory, symlink, FIFO or unreadable file are
   const cases = {
     delete: 'rm tests/locked.test.mjs',
     directory: 'rm tests/locked.test.mjs && mkdir -p tests/locked.test.mjs/inner',
-    symlink: 'cp tests/locked.test.mjs /tmp/nyitl-locked-copy-$$ && rm tests/locked.test.mjs && ln -s /tmp/nyitl-locked-copy-$$ tests/locked.test.mjs',
+    symlink: 'cp tests/locked.test.mjs .git/nyitl-locked-copy && rm tests/locked.test.mjs && ln -s ../.git/nyitl-locked-copy tests/locked.test.mjs',
     fifo: 'rm tests/locked.test.mjs && mkfifo tests/locked.test.mjs',
     unreadable: 'chmod 000 tests/locked.test.mjs',
   };

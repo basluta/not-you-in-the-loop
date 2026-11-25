@@ -482,7 +482,9 @@ test('a tamper breaker outranks a pause', async () => {
       if (existsSync(join(p.dir, 'docs/out.txt'))) pause.request();
     }, 50);
     const { result } = await iterate(p, { pause });
+    assert.equal(pause.requested, true, 'the pause really fired');
     assert.equal(result.verdict, 'breaker');
+    assert.equal(result.breakerReason, 'tamper');
     assert.ok(result.receipt.warnings.some((w) => /git-config/.test(w)));
   } finally {
     clearInterval(timer);

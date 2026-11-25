@@ -124,6 +124,8 @@ test('the last receipt lists only failed gates, their details, safe fences and e
   assert.ok(section.includes('(repository): agent-commit'));
   assert.ok(section.includes('````text\nexpected:\n```js\nx\n```\n````'), 'the fence is longer than any run of backticks in the output');
   assert.ok(!section.includes('\r'));
-  const custom = section.slice(section.indexOf('whitespace only'));
+  const customAt = section.indexOf('whitespace only');
+  assert.ok(customAt >= 0, 'the custom gate is in the prompt');
+  const custom = section.slice(customAt);
   assert.ok(!custom.includes('```'), 'no empty block for whitespace-only output');
 });
