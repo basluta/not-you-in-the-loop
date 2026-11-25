@@ -41,6 +41,7 @@ Design: `docs/superpowers/specs/2026-11-25-agentic-personas-plugin-design.md`, s
 - **REQ-017-11** THE SYSTEM SHALL pick, for each slot, the kept candidate whose minimum distance to every persona of every earlier session and to every persona already picked in the session is greatest, treating values within `1e-12` as ties and breaking ties by the number of new trait pairs and then by candidate order.
 - **REQ-017-12** IF a slot has no candidate left after dropping, THEN THE SYSTEM SHALL leave the slot empty and report it, and SHALL exit 1 without writing anything when every slot is empty.
 - **REQ-017-13** THE SYSTEM SHALL record the temperature and the anchors in `session.json`, and for each new persona its anchor, its distance from the anchor, its novelty, its new pairs and the band used.
+- **REQ-017-14** THE SYSTEM SHALL export `nextSession` from `packages/plugin-personas/src/index.mjs`, taking the space, the history, the anchors, the temperature and the count, and returning `{ session, candidates }`, where `candidates` holds each slot's kept candidates with their distance and novelty.
 
 ## Human verification
 

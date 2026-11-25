@@ -615,7 +615,8 @@ Manual watcher takeover belongs to SPEC-002, which will use `mode` and `watcherP
 ```
 
 `budget` here is goal-wide and cumulative. One pass over this goal is a sprint: it ends when the owner has given a verdict on every spec the machine built. Specs are found through the index; dependencies live only in frontmatter:
-- SPEC-001, 002, 003 and 004 have no dependencies;
+- SPEC-001, 002 and 004 have no dependencies;
+- SPEC-003 depends on SPEC-011, which keeps the spec's `db` frontmatter section (whole-branch review, 2026-11-25);
 - SPEC-005 depends on SPEC-004;
 - SPEC-006 depends on SPEC-003 and SPEC-017 (which builds on SPEC-016).
 

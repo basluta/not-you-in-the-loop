@@ -33,7 +33,7 @@ Design: `docs/superpowers/specs/2026-11-22-nyitl-bootstrap-design.md`, with the 
 - **REQ-000-11** THE SYSTEM SHALL parse each spec's YAML frontmatter, EARS requirements and human verification section, and SHALL reject a `ready`, `built` or `done` task spec whose objective is missing or still `TODO(human)`. [core]
 - **REQ-000-12** THE SYSTEM SHALL load `nyitl.config.mjs` with the builder and auditor, the paths, the context files, the verify commands, the per-spec and goal budgets, the commit settings, the tamper watch paths, the hooks and the custom gates. [core]
 - **REQ-000-13** THE SYSTEM SHALL fail the Scope gate and restore every change outside `scope.allow`, in `deny` or `locked`, or in the global deny, after every iteration. [core]
-- **REQ-000-14** IF the builder changes git metadata, the hooks, `refs/nyitl/**`, a `tamper.watch` path, a receipt or the run lock, or leaves a merge, rebase, cherry-pick or revert in progress, THEN THE SYSTEM SHALL trip the `tamper` breaker. [core]
+- **REQ-000-14** IF the builder switches the branch, changes git metadata, the hooks, `refs/nyitl/**`, a `tamper.watch` path, an existing receipt or the run lock, or leaves a merge, rebase, cherry-pick or revert in progress, THEN THE SYSTEM SHALL trip the `tamper` breaker. [core]
 - **REQ-000-15** WHEN the builder makes a commit, THE SYSTEM SHALL move `HEAD` back to the start of the iteration, keep the work in the tree for the gates, and fail the Scope gate with an `agent-commit` violation. [core]
 - **REQ-000-16** THE SYSTEM SHALL keep full receipts in `.nyitl/`, and in git the final commits, the checkpoints under `refs/nyitl/checkpoints/*` and every human verdict with its trailers. [core]
 - **REQ-000-17** WHEN `nyitl init` runs, THE SYSTEM SHALL detect the package manager, the monorepo tool, the test and typecheck scripts, the git hooks, the agent rule files and the AI CLIs, and SHALL generate the config, the constitution, a draft spec, the goal, an example persona and the goal-planner skill without overwriting existing files. [core]
@@ -44,6 +44,13 @@ Design: `docs/superpowers/specs/2026-11-22-nyitl-bootstrap-design.md`, with the 
 - **REQ-000-22** WHEN an iteration, a closure or a verdict was interrupted by a crash, THE SYSTEM SHALL reconcile it on the next start from `active-iteration.json`, `closing` or `verifying`, without losing committed work. [core]
 - **REQ-000-23** THE SYSTEM SHALL govern its own repository with this constitution, this master spec and `specs/GOAL.json`, which lists every spec that completes nyitl beyond the hand-built core. [core]
 - **REQ-000-24** THE SYSTEM SHALL make `npm test` run SPEC-000's suite and the suites of `built` or `done` task specs only, so the locked tests of a `ready` spec never break it. [core]
+- **REQ-000-50** THE SYSTEM SHALL match scope globs on repository-relative paths only, rejecting absolute paths, `..` and braces, matching dotfiles like other files, and folding case when the repository is case-insensitive. [core]
+- **REQ-000-51** IF the goal lists an unknown spec, a master spec, or a dependency cycle, THEN THE SYSTEM SHALL refuse to run it. [core]
+- **REQ-000-52** IF `nyitl run` finds the goal `paused`, `breaker`, `running` or `failed`, THEN THE SYSTEM SHALL refuse and point to `nyitl resume`. [core]
+- **REQ-000-53** IF `nyitl pause` finds no live runner holding the lock, THEN THE SYSTEM SHALL refuse without writing anything. [core]
+- **REQ-000-54** IF `nyitl resume` follows a `tamper` breaker without `--ack-tamper` or on a dirty tree, THEN THE SYSTEM SHALL refuse. [core]
+- **REQ-000-55** WHEN `nyitl init` runs, THE SYSTEM SHALL overwrite existing files only with `--force`, and SHALL add `.nyitl/` to `.gitignore` once. [core]
+- **REQ-000-56** THE SYSTEM SHALL answer `nyitl watch`, `nyitl persona` and `nyitl ui` with exit 1 and the spec that builds them, until those specs exist, and SHALL print `nyitl status --json` as JSON. [core]
 
 ### 3. Maker-checker
 
@@ -72,7 +79,7 @@ Design: `docs/superpowers/specs/2026-11-22-nyitl-bootstrap-design.md`, with the 
 ### 7. Human verification
 
 - **REQ-000-37** THE SYSTEM SHALL take a spec only to `built`, and SHALL make it `done` only on a human verdict, which the core records at a terminal with `nyitl verify`. [core]
-- **REQ-000-38** IF `nyitl verify` finds no TTY, no run lock, a dirty tree or no git identity, THEN THE SYSTEM SHALL refuse without recording anything. [core]
+- **REQ-000-38** IF stdin or stdout is not a TTY, another live process holds the run lock, `state.json` is missing, the branch is not the goal's, the goal is not `idle`, `awaiting-verification` or `done`, the tree is dirty, or git has no author identity at the start of `nyitl verify`, THEN THE SYSTEM SHALL refuse without recording anything. [core]
 - **REQ-000-39** THE SYSTEM SHALL offer for verification only the `built` specs whose dependencies are all `done`, in topological order. [core]
 - **REQ-000-40** WHEN the human fails a spec, THE SYSTEM SHALL reopen it and its built dependents, with the human's note as the highest-priority feedback of the next round. [core]
 - **REQ-000-41** WHERE a spec was planned from an intake bundle, THE SYSTEM SHALL refuse to build it until the client's approval of that exact bundle is recorded. [SPEC-013]
@@ -92,19 +99,19 @@ Design: `docs/superpowers/specs/2026-11-22-nyitl-bootstrap-design.md`, with the 
 
 | Design section | Requirements |
 |---|---|
-| §5.1 Spec format | REQ-000-11 |
+| §5.1 Spec format | REQ-000-11, REQ-000-50 |
 | §5.2 Configuration | REQ-000-12 |
 | §5.3 Adapters | REQ-000-02, REQ-000-03 |
 | §5.4 Prompt | REQ-000-01 |
 | §5.5 Loop engine | REQ-000-04, REQ-000-05, REQ-000-13, REQ-000-14, REQ-000-15, REQ-000-25 |
 | §5.6 Spec closure | REQ-000-08, REQ-000-09, REQ-000-10 |
 | §5.7 Human verification | REQ-000-37, REQ-000-38, REQ-000-39, REQ-000-40 |
-| §5.8 Goal runner | REQ-000-06, REQ-000-07, REQ-000-19, REQ-000-20, REQ-000-21, REQ-000-22 |
-| §5.9 Pause and resume | REQ-000-28, REQ-000-29, REQ-000-30 |
+| §5.8 Goal runner | REQ-000-06, REQ-000-07, REQ-000-19, REQ-000-20, REQ-000-21, REQ-000-22, REQ-000-51, REQ-000-52 |
+| §5.9 Pause and resume | REQ-000-28, REQ-000-29, REQ-000-30, REQ-000-53, REQ-000-54 |
 | §5.10 GOAL.json | REQ-000-23 |
 | §5.11 Bootstrap and dogfooding | REQ-000-23, REQ-000-24 |
-| §5.12 init-scanner and `nyitl init` | REQ-000-17 |
-| §5.13 CLI | REQ-000-18 |
+| §5.12 init-scanner and `nyitl init` | REQ-000-17, REQ-000-55 |
+| §5.13 CLI | REQ-000-18, REQ-000-56 |
 | §5.14 Audit trail | REQ-000-16 |
 
 ## Human verification

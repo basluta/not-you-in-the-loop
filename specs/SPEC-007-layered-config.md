@@ -31,7 +31,7 @@ Design: `docs/superpowers/specs/2026-11-24-plugin-extension-system-design.md`, s
 ## Requirements
 
 - **REQ-007-01** WHEN `loadConfig(repoRoot, opts)` is called, THE SYSTEM SHALL load at most three layers in this order of increasing precedence: the user layer at `opts.userConfigPath`, the repository layer at `<repoRoot>/nyitl.config.mjs`, and the local layer at `opts.configPath` or, when it is absent, `<repoRoot>/nyitl.local.mjs`.
-- **REQ-007-02** IF `opts.userConfigPath` is not provided, THEN THE SYSTEM SHALL NOT read any file outside the repository to build the configuration.
+- **REQ-007-02** IF `opts.userConfigPath` is not provided, THEN THE SYSTEM SHALL NOT read any user-layer file outside the repository, while still loading an explicit `opts.configPath`.
 - **REQ-007-03** THE SYSTEM SHALL replace `builder`, `auditor`, `decision`, `commit.sign` and `verify.timeout_ms` with the value of the highest layer that sets them.
 - **REQ-007-04** THE SYSTEM SHALL take `paths.specs` and `paths.constitution` only from the repository layer, and SHALL record a warning in `configWarnings` when the user or local layer sets them.
 - **REQ-007-05** THE SYSTEM SHALL compute `tamper.watch` and `context.files` as the deduplicated union of every layer, so that no layer can remove an entry set by another layer.

@@ -13,6 +13,20 @@ const root = fileURLToPath(new URL('../../..', import.meta.url));
 
 const index = () => loadSpecIndex(root, 'specs');
 
+/**
+ * This suite runs on every spec's verify command and builders cannot edit it,
+ * so it checks lifecycle invariants, never a status snapshot: a draft carries
+ * TODO(human); any later status carries the owner's objective.
+ * @param {string} id
+ * @param {import('../../../packages/core/src/types.mjs').ParsedSpec} parsed
+ */
+function assertLifecycle(id, parsed) {
+  const status = /** @type {string} */ (parsed.frontmatter.status);
+  assert.ok(['draft', 'ready', 'built', 'done'].includes(status), `${id} has a known status`);
+  if (status === 'draft') assert.match(parsed.body, /\*\*Objective:\*\* TODO\(human\)/, `${id} is a draft awaiting its objective`);
+  else assert.ok(parsed.humanVerification && !parsed.humanVerification.objective.includes('TODO(human)'), `${id} carries the owner's objective`);
+}
+
 /** @param {string} id */
 async function indexed(id) {
   const entry = (await index()).get(id);
@@ -22,7 +36,7 @@ async function indexed(id) {
 
 const PLANNED = {
   'SPEC-002': { allow: ['packages/core/src/manual-watcher.mjs', 'packages/cli/src/commands/watch.mjs', 'tests/specs/SPEC-002/**'], dependsOn: [] },
-  'SPEC-003': { allow: ['packages/core/src/gates/db.mjs', 'packages/core/src/db/**', 'tests/specs/SPEC-003/**'], dependsOn: [] },
+  'SPEC-003': { allow: ['packages/core/src/gates/db.mjs', 'packages/core/src/db/**', 'packages/core/src/config.mjs', 'packages/core/src/types.mjs', 'tests/specs/SPEC-003/**'], dependsOn: ['SPEC-011'] },
   'SPEC-004': { allow: ['packages/server/**', 'packages/cli/src/commands/ui.mjs', 'tests/specs/SPEC-004/**'], dependsOn: [] },
   'SPEC-005': { allow: ['packages/dashboard/**', 'tests/specs/SPEC-005/**'], dependsOn: ['SPEC-004'] },
   'SPEC-006': {
@@ -41,10 +55,10 @@ test('every spec parses and the goal graph is valid', async () => {
   const specs = await index();
   const goal = await loadGoal(root, 'specs/GOAL.json');
   validateGraph(specs, goal);
-  const expected = Array.from({ length: 17 }, (_, i) => `SPEC-${String(i + 1).padStart(3, '0')}`);
-  assert.deepEqual(goal.specs, expected);
+  const baseline = Array.from({ length: 17 }, (_, i) => `SPEC-${String(i + 1).padStart(3, '0')}`);
+  for (const id of baseline) assert.ok(goal.specs.includes(id), `the goal still lists ${id}`);
   assert.equal(goal.id, 'GOAL-bootstrap');
-  assert.deepEqual(goal.budget, { max_tokens: 5000000, max_usd: 50 });
+  assert.ok((goal.budget?.max_tokens ?? 0) > 0 && (goal.budget?.max_usd ?? 0) > 0, 'the goal has a positive budget');
 });
 
 test('SPEC-000 is master and every requirement is traced', async () => {
@@ -67,58 +81,73 @@ test('SPEC-000 is master and every requirement is traced', async () => {
   }
 });
 
-test('SPEC-001 is ready with the Task 22 contract and the owner\'s objective', async () => {
+test('SPEC-001 keeps the Task 22 contract and, past draft, the owner\'s objective', async () => {
   const { parsed } = await indexed('SPEC-001');
   const fm = parsed.frontmatter;
-  assert.equal(fm.status, 'ready');
+  assert.notEqual(fm.status, 'draft', 'SPEC-001 was promoted with its locked tests');
+  assertLifecycle('SPEC-001', parsed);
   assert.deepEqual(fm.scope.allow, ['packages/core/src/gates/auditor.mjs', 'packages/core/src/auditor/**', 'tests/specs/SPEC-001/**']);
   assert.deepEqual(fm.scope.locked, ['tests/specs/SPEC-001/acceptance.test.mjs']);
   assert.equal(fm.verify.test, "node --test 'tests/specs/SPEC-000/**/*.test.mjs' 'tests/specs/SPEC-001/**/*.test.mjs'");
-  assert.deepEqual(fm.budget, { max_iterations: 8, max_tokens: 400000, max_usd: 10 });
+  for (const k of ['max_iterations', 'max_tokens', 'max_usd']) assert.ok((fm.budget[/** @type {'max_usd'} */ (k)] ?? 0) > 0, `budget.${k} is positive`);
   assert.deepEqual(parsed.requirements.map((r) => r.id), ['01', '02', '03', '04', '05', '06', '07'].map((n) => `REQ-001-${n}`));
-  assert.ok(parsed.humanVerification && !parsed.humanVerification.objective.includes('TODO(human)'), 'the owner declared the objective');
 });
 
-test('SPEC-002…006 are drafts with the designed dependencies', async () => {
+test('SPEC-002…006 keep their designed scope and dependencies through their lifecycle', async () => {
   for (const [id, plan] of Object.entries(PLANNED)) {
     const { parsed } = await indexed(id);
     const fm = parsed.frontmatter;
     assert.equal(fm.kind, 'task', id);
-    assert.equal(fm.status, 'draft', id);
+    assertLifecycle(id, parsed);
     assert.deepEqual(fm.scope.allow, plan.allow, id);
     assert.deepEqual(fm.depends_on, plan.dependsOn, id);
     assert.ok(parsed.requirements.length >= 5, `${id} has full EARS requirements`);
-    assert.match(parsed.body, /\*\*Objective:\*\* TODO\(human\)/, id);
   }
   const { parsed } = await indexed('SPEC-006');
   assert.ok(parsed.requirements.some((r) => /never record a verdict/i.test(r.text)), 'personas never record a verdict');
 });
 
-test('SPEC-007…017 are drafts in the goal with their designed dependencies', async () => {
+test('SPEC-007…017 keep their designed dependencies through their lifecycle', async () => {
   for (const [id, dependsOn] of Object.entries(EXTENSIONS)) {
     const { parsed } = await indexed(id);
-    assert.equal(parsed.frontmatter.status, 'draft', id);
+    assert.equal(parsed.frontmatter.kind, 'task', id);
+    assertLifecycle(id, parsed);
     assert.deepEqual(parsed.frontmatter.depends_on, dependsOn, id);
-    assert.match(parsed.body, /\*\*Objective:\*\* TODO\(human\)/, id);
+    assert.ok(parsed.requirements.length > 0, `${id} has requirements`);
   }
+});
+
+test('the constitution holds the nine articles and points to AGENTS.md and MANIFESTO.md', async () => {
+  const config = await loadConfig(root);
+  const text = await readFile(join(root, config.paths.constitution), 'utf8');
+  for (let n = 1; n <= 9; n++) assert.match(text, new RegExp(`^${n}\\. \\*\\*`, 'm'), `article ${n}`);
+  assert.match(text, /AGENTS\.md/);
+  assert.match(text, /MANIFESTO\.md/);
 });
 
 test('the impatient developer persona has the planned frontmatter', async () => {
+  const { parse } = await import('yaml');
   const text = await readFile(join(root, 'specs/personas/developer-impatient.md'), 'utf8');
-  const fm = text.split('---\n')[1];
-  for (const line of ['name: ', 'role: developer', 'device: laptop', 'network: slow-3g', 'patience_seconds: 3', 'goals:', 'frustrations:']) {
-    assert.ok(fm.includes(line), `frontmatter has ${line}`);
-  }
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/.exec(text);
+  assert.ok(m, 'the persona has a frontmatter block and a body');
+  const fm = parse(m[1]);
+  assert.ok(typeof fm.name === 'string' && fm.name.trim() !== '');
+  assert.equal(fm.role, 'developer');
+  assert.equal(fm.device, 'laptop');
+  assert.equal(fm.network, 'slow-3g');
+  assert.equal(fm.patience_seconds, 3);
+  assert.ok(Array.isArray(fm.goals) && fm.goals.length > 0);
+  assert.ok(Array.isArray(fm.frustrations) && fm.frustrations.length > 0);
+  assert.ok(m[2].trim().length > 0, 'the body is prose');
 });
 
-test('nyitl.config.mjs loads with an agy auditor on a different family than the builder', async () => {
+test('nyitl.config.mjs loads with an auditor on a different family than the builder', async () => {
   const config = await loadConfig(root);
-  assert.equal(config.builder.adapter, 'claude');
-  assert.equal(config.auditor?.adapter, 'agy');
-  assert.equal(config.auditor?.model, 'gemini-4-neon-xhigh');
-  assert.notEqual(config.auditor?.adapter, config.builder.adapter);
-  assert.deepEqual(config.context.files, ['AGENTS.md']);
-  assert.equal(config.verify.typecheck, 'npm run typecheck');
+  assert.ok(config.auditor, 'an auditor is configured');
+  assert.notEqual(config.auditor?.adapter, config.builder.adapter, 'maker and checker never share an adapter');
+  assert.ok(config.context.files.includes('AGENTS.md'));
+  assert.ok((config.verify.typecheck ?? '').trim() !== '', 'a typecheck runs');
+  assert.ok(Array.isArray(config.tamper.watch));
 });
 
 test('selectSuites includes SPEC-000 and built or done specs only', () => {

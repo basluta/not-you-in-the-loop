@@ -1203,7 +1203,7 @@ tests/repro/.gitkeep
   | Spec | `scope.allow` | `depends_on` |
   |---|---|---|
   | 002 | `packages/core/src/manual-watcher.mjs`, `packages/cli/src/commands/watch.mjs`, `tests/specs/SPEC-002/**` | `[]` |
-  | 003 | `packages/core/src/gates/db.mjs`, `packages/core/src/db/**`, `tests/specs/SPEC-003/**` | `[]` |
+  | 003 | `packages/core/src/gates/db.mjs`, `packages/core/src/db/**`, `packages/core/src/config.mjs`, `packages/core/src/types.mjs`, `tests/specs/SPEC-003/**` | `[SPEC-011]` |
   | 004 | `packages/server/**`, `packages/cli/src/commands/ui.mjs`, `tests/specs/SPEC-004/**` | `[]` |
   | 005 | `packages/dashboard/**`, `tests/specs/SPEC-005/**` | `[SPEC-004]` |
   | 006 | `packages/plugin-personas/src/driver/**`, `packages/plugin-personas/src/index.mjs`, `tests/repro/**`, `tests/specs/SPEC-006/**` | `[SPEC-003, SPEC-017]` |
