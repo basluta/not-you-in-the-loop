@@ -13,7 +13,7 @@ scope:
   deny: []
   locked: ["tests/specs/SPEC-001/acceptance.test.mjs"]
 verify:
-  test: "node --test tests/specs/SPEC-000 tests/specs/SPEC-001"
+  test: "node --test 'tests/specs/SPEC-000/**/*.test.mjs' 'tests/specs/SPEC-001/**/*.test.mjs'"
   typecheck: "npm run typecheck"
 budget:
   max_iterations: 8

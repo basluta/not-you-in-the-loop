@@ -72,7 +72,7 @@ test('SPEC-001 is a draft with the Task 22 contract', async () => {
   assert.equal(fm.status, 'draft');
   assert.deepEqual(fm.scope.allow, ['packages/core/src/gates/auditor.mjs', 'packages/core/src/auditor/**', 'tests/specs/SPEC-001/**']);
   assert.deepEqual(fm.scope.locked, ['tests/specs/SPEC-001/acceptance.test.mjs']);
-  assert.equal(fm.verify.test, 'node --test tests/specs/SPEC-000 tests/specs/SPEC-001');
+  assert.equal(fm.verify.test, "node --test 'tests/specs/SPEC-000/**/*.test.mjs' 'tests/specs/SPEC-001/**/*.test.mjs'");
   assert.deepEqual(fm.budget, { max_iterations: 8, max_tokens: 400000, max_usd: 10 });
   assert.deepEqual(parsed.requirements.map((r) => r.id), ['01', '02', '03', '04', '05', '06', '07'].map((n) => `REQ-001-${n}`));
   assert.match(parsed.body, /\*\*Objective:\*\* TODO\(human\)/);
