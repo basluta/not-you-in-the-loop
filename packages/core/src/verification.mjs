@@ -1,0 +1,260 @@
+// Human verification (design §5.7): only a person gives a verdict. The
+// harness checks who may give it, commits the status change as a human
+// commit, and opens a new round on a fail. The `verifying` entry in the
+// state makes every step recoverable after a crash.
+import { readFile, writeFile, rm, mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { buildVerdictMessage } from './commit-message.mjs';
+import { rewriteStatusLine } from './spec-parser.mjs';
+import { writeFileAtomic } from './fs-atomic.mjs';
+import { git, headSha, currentBranch, isClean, isAncestor, authorIdent, commitTrailers } from './git.mjs';
+import { loadSpecIndex, loadGoal, topoOrder, dependentsOf, goalStatusFromSpecs } from './spec-index.mjs';
+import { newSpecState } from './state-store.mjs';
+import { signArgs } from './closure.mjs';
+
+/** @typedef {import('./types.mjs').State} State */
+/** @typedef {import('./types.mjs').ResolvedConfig} ResolvedConfig */
+/** @typedef {import('./types.mjs').IndexedSpec} IndexedSpec */
+/** @typedef {import('./types.mjs').Goal} Goal */
+/** @typedef {import('./types.mjs').SpecState} SpecState */
+/** @typedef {import('./types.mjs').ReopenEntry} ReopenEntry */
+/** @typedef {import('./types.mjs').Verifying} Verifying */
+/** @typedef {import('./types.mjs').VerificationReceipt} VerificationReceipt */
+/** @typedef {import('./state-store.mjs').Store} Store */
+/** @typedef {Map<string, IndexedSpec>} SpecIndex */
+
+/** A refusal the person can act on: `nyitl verify` exits 1 with its message. */
+export class VerifyRefusal extends Error {
+  /** @param {string} message */
+  constructor(message) {
+    super(message);
+    this.name = 'VerifyRefusal';
+    /** @type {1} */
+    this.exitCode = 1;
+  }
+}
+
+const INTERRUPTED = ['running', 'paused', 'breaker', 'failed'];
+
+/**
+ * The preconditions of `verify`, checked after the shared startup and before
+ * any write of its own. Throws VerifyRefusal with what to do about it.
+ * @param {{repo: string, store: Store, state: State|null, isTTY: boolean}} args
+ * @returns {Promise<{by: string}>}
+ */
+export async function checkVerifyPreconditions({ repo, store, state, isTTY }) {
+  if (!isTTY) throw new VerifyRefusal('human verification needs a human at the terminal');
+  const lock = await store.readLock();
+  if (!lock || lock.pid !== process.pid) throw new VerifyRefusal('nyitl verify must hold the run lock: is another nyitl process running here?');
+  if (!state) throw new VerifyRefusal('nothing to verify: no goal has run here yet; start one with nyitl run');
+  if ((await currentBranch(repo)) !== state.branch) throw new VerifyRefusal(`the goal ${state.goalId} runs on ${state.branch}: switch to it first`);
+  if (INTERRUPTED.includes(state.status)) throw new VerifyRefusal(`the goal ${state.goalId} is ${state.status}: finish the run with nyitl resume first`);
+  const by = await authorIdent(repo);
+  if (!by) throw new VerifyRefusal('git has no author identity: set user.name and user.email (the verdict records it as Nyitl-Verified-By)');
+  if (!(await isClean(repo))) throw new VerifyRefusal('the working tree must be clean, since a verdict applies to committed work: commit or stash your changes first');
+  return { by };
+}
+
+/**
+ * Built goal specs whose dependencies are all done, in topological order;
+ * the other built ones wait, with the dependencies that hold them back.
+ * @param {SpecIndex} index
+ * @param {Goal} goal
+ * @returns {{eligible: string[], waiting: {id: string, blockedBy: string[]}[]}}
+ */
+export function verificationCandidates(index, goal) {
+  /** @type {string[]} */
+  const eligible = [];
+  /** @type {{id: string, blockedBy: string[]}[]} */
+  const waiting = [];
+  for (const id of topoOrder(index, goal.specs)) {
+    const spec = index.get(id);
+    if (spec?.parsed.frontmatter.status !== 'built') continue;
+    const blockedBy = spec.parsed.frontmatter.depends_on.filter((d) => index.get(d)?.parsed.frontmatter.status !== 'done').sort();
+    if (blockedBy.length) waiting.push({ id, blockedBy });
+    else eligible.push(id);
+  }
+  return { eligible, waiting };
+}
+
+/**
+ * Why `specId` cannot be verified now, or null.
+ * @param {SpecIndex} index
+ * @param {Goal} goal
+ * @param {string} specId
+ * @returns {string|null}
+ */
+export function verificationProblem(index, goal, specId) {
+  const spec = index.get(specId);
+  if (!goal.specs.includes(specId) || !spec) return `${specId} is not in the goal ${goal.id}`;
+  const status = spec.parsed.frontmatter.status;
+  if (status !== 'built') return `${specId} is ${status}, not built: only built specs can be verified`;
+  const waiting = spec.parsed.frontmatter.depends_on.filter((d) => index.get(d)?.parsed.frontmatter.status !== 'done').sort();
+  if (waiting.length) {
+    return `${specId} waits for ${waiting.map((d) => `${d} (${index.get(d)?.parsed.frontmatter.status ?? 'unknown'})`).join(', ')} to be done`;
+  }
+  return null;
+}
+
+/**
+ * A fail opens a new round: counters measured from here, base and closure
+ * forgotten, stall reset, the note queued for the next prompt.
+ * @param {SpecState} sp
+ * @param {ReopenEntry} entry
+ */
+function reopen(sp, entry) {
+  sp.status = 'ready';
+  sp.round += 1;
+  sp.roundStart = { iterations: sp.iterations, tokens: sp.tokens, costUsd: sp.costUsd };
+  sp.baseSha = null;
+  sp.builtCommit = null;
+  sp.roundNullUsage = { tokens: 0, costUsd: 0 };
+  sp.stallCount = 0;
+  sp.lastFailureSignature = null;
+  sp.reopenFeedback = [...sp.reopenFeedback, entry];
+}
+
+/**
+ * Steps 4-6, from the persisted `verifying` entry: the receipt, one state
+ * write, then onSpecVerified. A replay after a crash changes nothing twice:
+ * the receipt name is fixed and the state write is what clears the entry.
+ * @param {{repo: string, store: Store, config: ResolvedConfig, state: State, goal: Goal, commit: string}} args
+ * @returns {Promise<VerificationReceipt>}
+ */
+async function finishVerdict({ repo, store, config, state, goal, commit }) {
+  const v = /** @type {Verifying} */ (state.verifying);
+  /** @type {VerificationReceipt} */
+  const receipt = { spec: v.spec, kind: 'human-verification', round: v.round, verdict: v.verdict, note: v.note, by: v.by, at: new Date().toISOString(), commit, reopened: v.reopened, warnings: [] };
+  await store.writeVerificationReceipt(receipt);
+
+  // The committed statuses.
+  const index = await loadSpecIndex(repo, config.paths.specs);
+  if (v.verdict === 'pass') {
+    (state.specs[v.spec] ??= newSpecState()).status = 'done';
+  } else {
+    const entry = { spec: v.spec, round: v.round, note: v.note };
+    for (const id of [v.spec, ...v.reopened]) reopen((state.specs[id] ??= newSpecState()), entry);
+    // Diamonds: a dependent reopened by an earlier verdict hears about this one
+    // too, without a second bump. The specs this verdict reopened are now ready
+    // on disk as well, so they are excluded by name.
+    for (const id of dependentsOf(index, goal, v.spec)) {
+      const sp = state.specs[id];
+      if (v.reopened.includes(id) || !sp || sp.round < 2 || index.get(id)?.parsed.frontmatter.status !== 'ready') continue;
+      sp.reopenFeedback = [...sp.reopenFeedback, entry];
+    }
+  }
+  state.verifying = null;
+  state.status = goalStatusFromSpecs(index, goal);
+  await store.writeState(state);
+
+  if (config.hooks.onSpecVerified) {
+    try {
+      await config.hooks.onSpecVerified({ spec: v.spec, state }, receipt);
+    } catch (e) {
+      receipt.warnings.push(`hook onSpecVerified failed: ${e instanceof Error ? e.message : String(e)}`);
+      await store.writeVerificationReceipt(receipt);
+    }
+  }
+  return receipt;
+}
+
+/**
+ * Records a verdict on a built spec (design §5.7 steps 1-6). The caller's
+ * `state` is updated in place and written through `store`. A commit that
+ * fails (a hook rejects it, signing fails) restores `preVerifyHead` and
+ * records nothing.
+ * @param {{repo: string, store: Store, config: ResolvedConfig, state: State, index: SpecIndex, goal: Goal, specId: string,
+ *   verdict: 'pass'|'fail', note: string, by: string}} args
+ * @returns {Promise<{commit: string, reopened: string[]}>}
+ */
+export async function recordVerdict({ repo, store, config, state, index, goal, specId, verdict, note, by }) {
+  if (verdict === 'fail' && !note.trim()) throw new VerifyRefusal('a fail needs a note: say what you saw, so the next round can fix it');
+  const problem = verificationProblem(index, goal, specId);
+  if (problem) throw new VerifyRefusal(problem);
+  const spec = /** @type {IndexedSpec} */ (index.get(specId));
+  const round = state.specs[specId]?.round ?? 1;
+  const reopened = verdict === 'fail' ? dependentsOf(index, goal, specId).filter((id) => index.get(id)?.parsed.frontmatter.status === 'built') : [];
+  const preVerifyHead = /** @type {string} */ (await headSha(repo));
+
+  // 1. The entry comes first: every later step is replayed or rolled back from it.
+  state.verifying = { spec: specId, round, verdict, note, by, reopened, preVerifyHead };
+  await store.writeState(state);
+
+  // 2. Only status lines change.
+  const touched = [spec, ...reopened.map((id) => /** @type {IndexedSpec} */ (index.get(id)))];
+  for (const sp of touched) {
+    const file = join(repo, sp.path);
+    await writeFileAtomic(file, rewriteStatusLine(await readFile(file, 'utf8'), 'built', verdict === 'pass' ? 'done' : 'ready'));
+  }
+
+  // 3. A human commit: the project's hooks run as git runs them.
+  await mkdir(store.paths.tmp, { recursive: true });
+  const msgFile = join(store.paths.tmp, `verdict-msg-${randomBytes(6).toString('hex')}`);
+  try {
+    await git(repo, ['add', '--', ...touched.map((sp) => sp.path)]);
+    await writeFile(msgFile, buildVerdictMessage({ frontmatter: spec.parsed.frontmatter, configTrailers: config.commit.trailers, specId, round, verdict, note, by, reopened }));
+    const commit = await git(repo, ['commit', '-q', '--cleanup=verbatim', '-F', msgFile, ...signArgs(config)], { allowFail: true });
+    if (commit.code !== 0) {
+      // The tree was clean seconds ago: nothing of the human's is lost.
+      await git(repo, ['reset', '-q', '--hard', preVerifyHead]);
+      await git(repo, ['clean', '-q', '-fd']);
+      state.verifying = null;
+      await store.writeState(state);
+      const retry = note.trim() ? `\nYour note, to retry without retyping it:\n${note}` : '';
+      throw new VerifyRefusal(`the verdict commit failed, so nothing was recorded:\n${`${commit.stdout}${commit.stderr}`.trim()}${retry}`);
+    }
+  } finally {
+    await rm(msgFile, { force: true });
+  }
+  const sha = /** @type {string} */ (await headSha(repo));
+  await finishVerdict({ repo, store, config, state, goal, commit: sha });
+  return { commit: sha, reopened };
+}
+
+/**
+ * Reconciles a verdict that crashed while being recorded. HEAD is compared
+ * with `preVerifyHead` before any spec is read: before the commit the spec
+ * files may be half-written, so the rollback never parses them.
+ * - HEAD is the verdict commit: replay steps 4-6 (the index and goal are loaded here);
+ * - anything else: `git reset --hard <preVerifyHead>` without `git clean`, so
+ *   untracked files the human created after the crash survive.
+ * @param {{repo: string, store: Store, config: ResolvedConfig, state: State}} args
+ * @returns {Promise<'none'|'replayed'|'rolledBack'>}
+ */
+export async function reconcileVerifying({ repo, store, config, state }) {
+  const v = state.verifying;
+  if (!v) return 'none';
+  const head = await headSha(repo);
+  if (head && head !== v.preVerifyHead && (await isAncestor(repo, v.preVerifyHead, head).catch(() => false))) {
+    const t = await commitTrailers(repo, head);
+    if (t['Nyitl-Spec']?.includes(v.spec) && t['Nyitl-Round']?.includes(String(v.round)) && t['Nyitl-Verification']?.includes(v.verdict)) {
+      const goal = await loadGoal(repo, state.runOptions.goalPath);
+      await finishVerdict({ repo, store, config, state, goal, commit: head });
+      return 'replayed';
+    }
+  }
+  await git(repo, ['reset', '-q', '--hard', v.preVerifyHead]);
+  state.verifying = null;
+  await store.writeState(state);
+  return 'rolledBack';
+}
+
+/**
+ * The closure commit of `specId` in `round`, for when `builtCommit` is not
+ * in the state: the newest commit carrying `Nyitl-Spec`, `Nyitl-Round` and
+ * `Nyitl-Iterations` (verdict and checkpoint commits lack the last one).
+ * @param {string} repo
+ * @param {string} specId
+ * @param {number} round
+ * @returns {Promise<string|null>}
+ */
+export async function findBuiltCommit(repo, specId, round) {
+  const r = await git(repo, ['log', '--format=%H', '--fixed-strings', `--grep=Nyitl-Spec: ${specId}`, 'HEAD'], { allowFail: true });
+  if (r.code !== 0) return null;
+  for (const sha of r.stdout.split('\n').filter(Boolean)) {
+    const t = await commitTrailers(repo, sha);
+    if (t['Nyitl-Spec']?.includes(specId) && t['Nyitl-Round']?.includes(String(round)) && t['Nyitl-Iterations']) return sha;
+  }
+  return null;
+}

@@ -1,13 +1,11 @@
 // The shared startup of `run`, `resume` and `verify` (design §5.7): take the
 // run lock, then reconcile a verdict that crashed while being recorded.
+import { reconcileVerifying as defaultReconcileVerifying } from './verification.mjs';
 
 /** @typedef {import('./types.mjs').State} State */
 /** @typedef {import('./types.mjs').ResolvedConfig} ResolvedConfig */
 /** @typedef {import('./state-store.mjs').Store} Store */
 /** @typedef {(args: {repo: string, store: Store, config: ResolvedConfig, state: State}) => Promise<'none'|'replayed'|'rolledBack'>} ReconcileVerifying */
-
-/** The seam's default until verification is wired in: nothing to reconcile. */
-const noReconcile = async () => /** @type {const} */ ('none');
 
 /**
  * Acquires `.nyitl/run.lock` (a stale lock of a dead process is taken over)
@@ -18,7 +16,7 @@ const noReconcile = async () => /** @type {const} */ ('none');
  * @returns {Promise<{release: () => Promise<void>, state: State|null, staleTakeover: boolean}>}
  */
 export async function sharedStartup({ repo, store, config, deps = {}, log = () => {} }) {
-  const reconcileVerifying = deps.reconcileVerifying ?? noReconcile;
+  const reconcileVerifying = deps.reconcileVerifying ?? defaultReconcileVerifying;
   const lock = await store.acquireLock();
   if (lock.staleTakeover) log('warning: took over a stale .nyitl/run.lock left by a process that no longer runs');
   try {

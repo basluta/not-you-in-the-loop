@@ -1,0 +1,512 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFile, readFile, chmod, mkdir, mkdtemp, rm, realpath, readdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { makeProject, TEST_USER, TEST_EMAIL } from '../../helpers/repo.mjs';
+import { specText } from '../../helpers/spec-text.mjs';
+import { createStore, newState, newSpecState } from '../../../packages/core/src/state-store.mjs';
+import { loadConfig } from '../../../packages/core/src/config.mjs';
+import { loadSpecIndex, loadGoal } from '../../../packages/core/src/spec-index.mjs';
+import { sharedStartup } from '../../../packages/core/src/startup.mjs';
+import { headSha, commitTrailers } from '../../../packages/core/src/git.mjs';
+import { runGoal } from '../../../packages/core/src/goal-runner.mjs';
+import {
+  VerifyRefusal, checkVerifyPreconditions, verificationCandidates, recordVerdict, reconcileVerifying, findBuiltCommit,
+} from '../../../packages/core/src/verification.mjs';
+
+/** @typedef {import('../../../packages/core/src/types.mjs').State} State */
+/** @typedef {import('../../helpers/repo.mjs').TestProject} TestProject */
+/** @typedef {import('../../../packages/core/src/state-store.mjs').Store} Store */
+
+const BY = `${TEST_USER} <${TEST_EMAIL}>`;
+const OK = 'test "$(cat src/value.txt 2>/dev/null)" = ok';
+const RUN_OPTIONS = { goalPath: 'specs/GOAL.json', targetSpec: null, adapter: null, maxIterations: null, maxUsd: null };
+
+/**
+ * A goal whose specs are past the machine work, with a matching state.
+ * @param {{id: string, status: string, dependsOn?: string[], extra?: Partial<import('../../../packages/core/src/types.mjs').SpecState>}[]} defs
+ * @param {Partial<State>} [stateExtra]
+ */
+async function verifyProject(defs, stateExtra = {}) {
+  const p = await makeProject({
+    specs: defs.map((d) => specText({ id: d.id, status: d.status, dependsOn: d.dependsOn ?? [], allow: [`src/${d.id}/**`] })),
+    scenario: { iterations: [[]] },
+  });
+  const state = newState({ goalId: 'GOAL-test', branch: 'main', runOptions: RUN_OPTIONS });
+  state.status = 'awaiting-verification';
+  for (const d of defs) state.specs[d.id] = { ...newSpecState(), status: /** @type {any} */ (d.status), ...d.extra };
+  Object.assign(state, stateExtra);
+  const store = createStore(p.dir);
+  await store.writeState(state);
+  return { p, store };
+}
+
+/** @param {Store} store */
+const readState = async (store) => /** @type {State} */ (await store.readState());
+
+/**
+ * What recordVerdict needs, read fresh from disk.
+ * @param {TestProject} p
+ * @param {Store} store
+ */
+async function context(p, store) {
+  const config = await loadConfig(p.dir);
+  return { repo: p.dir, store, config, state: await readState(store), index: await loadSpecIndex(p.dir, config.paths.specs), goal: await loadGoal(p.dir, 'specs/GOAL.json') };
+}
+
+/** @param {TestProject} p @param {string} name @param {string} body */
+async function writeHook(p, name, body) {
+  const dir = join(p.dir, '.git', 'hooks');
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, name), body);
+  await chmod(join(dir, name), 0o755);
+}
+
+/** @param {TestProject} p @param {string} id */
+const statusOf = async (p, id) => /^status: (\w+)$/m.exec(await p.read(`specs/${id}.md`))?.[1];
+
+/** @param {Store} store @param {string} spec @param {number} round */
+const readVerification = async (store, spec, round) => JSON.parse(await readFile(join(store.paths.receipts(spec), `verification-${round}.json`), 'utf8'));
+
+/** @param {RegExp} re */
+const refusal = (re) => (/** @type {unknown} */ e) => e instanceof VerifyRefusal && e.exitCode === 1 && re.test(e.message);
+
+test('pass writes done, commits with verification trailers and runs project hooks', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
+  try {
+    const marker = join(p.dir, '.git', 'hook-ran');
+    await writeHook(p, 'commit-msg', `#!/bin/sh\necho ran >> "${marker}"\n`);
+    const before = await headSha(p.dir);
+    const r = await recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'pass', note: '', by: BY });
+    assert.equal(r.commit, await headSha(p.dir));
+    assert.deepEqual(r.reopened, []);
+    assert.equal(await p.git('rev-parse', 'HEAD^'), before);
+    assert.equal(await statusOf(p, 'SPEC-001'), 'done');
+    assert.equal((await p.git('log', '-1', '--format=%B')).trimEnd(), `chore: verify SPEC-001\n\nNyitl-Spec: SPEC-001\nNyitl-Round: 1\nNyitl-Verification: pass\nNyitl-Verified-By: ${BY}`);
+    assert.equal(await p.git('diff', '--name-only', 'HEAD^', 'HEAD'), 'specs/SPEC-001.md');
+    assert.ok(existsSync(marker), 'the commit-msg hook ran');
+    const receipt = await readVerification(store, 'SPEC-001', 1);
+    assert.match(receipt.at, /^\d{4}-\d\d-\d\dT/);
+    assert.deepEqual({ ...receipt, at: null }, { spec: 'SPEC-001', kind: 'human-verification', round: 1, verdict: 'pass', note: '', by: BY, at: null, commit: r.commit, reopened: [], warnings: [] });
+    assert.equal(existsSync(store.paths.lastReceipt), false, 'a verdict never becomes last-receipt.json');
+    const s = await readState(store);
+    assert.equal(s.verifying, null);
+    assert.equal(s.status, 'done');
+    assert.equal(s.specs['SPEC-001'].status, 'done');
+    assert.equal(await p.git('status', '--porcelain'), '');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('fail without a note is refused', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
+  try {
+    const head = await headSha(p.dir);
+    for (const note of ['', '  \n ']) {
+      await assert.rejects(recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'fail', note, by: BY }), refusal(/note/));
+    }
+    assert.equal(await headSha(p.dir), head);
+    assert.equal(await statusOf(p, 'SPEC-001'), 'built');
+    assert.equal((await readState(store)).verifying, null);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('recordVerdict refuses a spec that is not eligible', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'] }, { id: 'SPEC-003', status: 'ready' }]);
+  try {
+    const head = await headSha(p.dir);
+    const ctx = await context(p, store);
+    await assert.rejects(recordVerdict({ ...ctx, specId: 'SPEC-009', verdict: 'pass', note: '', by: BY }), refusal(/SPEC-009 is not in the goal/));
+    await assert.rejects(recordVerdict({ ...ctx, specId: 'SPEC-003', verdict: 'pass', note: '', by: BY }), refusal(/SPEC-003 is ready, not built/));
+    await assert.rejects(recordVerdict({ ...ctx, specId: 'SPEC-002', verdict: 'pass', note: '', by: BY }), refusal(/SPEC-002 waits for SPEC-001/));
+    assert.equal(await headSha(p.dir), head);
+    assert.equal((await readState(store)).verifying, null);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('fail reopens the spec and its transitive built dependents and starts a new round', async () => {
+  const worked = { iterations: 3, tokens: 1200, costUsd: 0.75, baseSha: 'a'.repeat(40), builtCommit: 'b'.repeat(40), roundNullUsage: { tokens: 1, costUsd: 2 }, stallCount: 2, lastFailureSignature: 'sig' };
+  const { p, store } = await verifyProject([
+    { id: 'SPEC-001', status: 'built', extra: worked },
+    { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'], extra: worked },
+    { id: 'SPEC-003', status: 'built', dependsOn: ['SPEC-002'], extra: worked },
+    { id: 'SPEC-004', status: 'done' },
+    { id: 'SPEC-005', status: 'ready', dependsOn: ['SPEC-001'] },
+  ]);
+  try {
+    const note = 'The login button does nothing on the second click.';
+    const r = await recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'fail', note, by: BY });
+    assert.deepEqual(r.reopened, ['SPEC-002', 'SPEC-003']);
+    for (const id of ['SPEC-001', 'SPEC-002', 'SPEC-003']) assert.equal(await statusOf(p, id), 'ready', id);
+    assert.equal(await statusOf(p, 'SPEC-004'), 'done');
+    assert.equal(await p.git('log', '-1', '--format=%s'), 'chore: reopen SPEC-001 after human verification');
+    assert.match(await p.git('log', '-1', '--format=%b'), /The login button does nothing/);
+    const trailers = await commitTrailers(p.dir, r.commit);
+    assert.deepEqual(trailers['Nyitl-Reopened'], ['SPEC-002', 'SPEC-003']);
+    assert.deepEqual(trailers['Nyitl-Verification'], ['fail']);
+    const s = await readState(store);
+    for (const id of ['SPEC-001', 'SPEC-002', 'SPEC-003']) {
+      const sp = s.specs[id];
+      assert.equal(sp.status, 'ready', id);
+      assert.equal(sp.round, 2, id);
+      assert.deepEqual(sp.roundStart, { iterations: 3, tokens: 1200, costUsd: 0.75 }, id);
+      assert.equal(sp.baseSha, null, id);
+      assert.equal(sp.builtCommit, null, id);
+      assert.deepEqual(sp.roundNullUsage, { tokens: 0, costUsd: 0 }, id);
+      assert.equal(sp.stallCount, 0, id);
+      assert.equal(sp.lastFailureSignature, null, id);
+      assert.deepEqual(sp.reopenFeedback, [{ spec: 'SPEC-001', round: 1, note }], id);
+    }
+    assert.equal(s.specs['SPEC-004'].round, 1);
+    assert.deepEqual([s.specs['SPEC-005'].round, s.specs['SPEC-005'].reopenFeedback], [1, []], 'a ready dependent never built gets no note');
+    assert.equal(s.status, 'idle');
+    assert.equal(s.verifying, null);
+    assert.deepEqual((await readVerification(store, 'SPEC-001', 1)).reopened, ['SPEC-002', 'SPEC-003']);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('diamond: a ready round-2 dependent gets the second note without a second bump', async () => {
+  const { p, store } = await verifyProject([
+    { id: 'SPEC-001', status: 'done' },
+    { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'] },
+    { id: 'SPEC-003', status: 'built', dependsOn: ['SPEC-001'] },
+    { id: 'SPEC-004', status: 'built', dependsOn: ['SPEC-002', 'SPEC-003'] },
+  ]);
+  try {
+    const first = await recordVerdict({ ...(await context(p, store)), specId: 'SPEC-002', verdict: 'fail', note: 'B is wrong', by: BY });
+    assert.deepEqual(first.reopened, ['SPEC-004']);
+    const second = await recordVerdict({ ...(await context(p, store)), specId: 'SPEC-003', verdict: 'fail', note: 'C is wrong', by: BY });
+    assert.deepEqual(second.reopened, [], 'a ready dependent is not reopened again');
+    assert.equal((await commitTrailers(p.dir, second.commit))['Nyitl-Reopened'], undefined);
+    const s = await readState(store);
+    assert.equal(s.specs['SPEC-004'].round, 2);
+    assert.deepEqual(s.specs['SPEC-004'].reopenFeedback, [{ spec: 'SPEC-002', round: 1, note: 'B is wrong' }, { spec: 'SPEC-003', round: 1, note: 'C is wrong' }]);
+    assert.equal(s.specs['SPEC-003'].round, 2);
+    assert.deepEqual(s.specs['SPEC-003'].reopenFeedback, [{ spec: 'SPEC-003', round: 1, note: 'C is wrong' }]);
+    assert.deepEqual(s.specs['SPEC-002'].reopenFeedback, [{ spec: 'SPEC-002', round: 1, note: 'B is wrong' }], 'an independent spec gets nothing');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('verification receipts are written per verified round and never overwrite each other', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
+  try {
+    await recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'fail', note: 'not yet', by: BY });
+    // The machine builds it again in round 2.
+    await p.write('specs/SPEC-001.md', (await p.read('specs/SPEC-001.md')).replace('status: ready', 'status: built'));
+    await p.git('commit', '-qam', 'feat: demo feature again');
+    const s = await readState(store);
+    s.specs['SPEC-001'].status = 'built';
+    s.status = 'awaiting-verification';
+    await store.writeState(s);
+    await recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'pass', note: 'good now', by: BY });
+    assert.deepEqual((await readdir(store.paths.receipts('SPEC-001'))).sort(), ['verification-1.json', 'verification-2.json']);
+    assert.deepEqual([(await readVerification(store, 'SPEC-001', 1)).verdict, (await readVerification(store, 'SPEC-001', 2)).verdict], ['fail', 'pass']);
+    assert.equal((await readVerification(store, 'SPEC-001', 2)).note, 'good now');
+    assert.equal((await readState(store)).status, 'done');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('eligibility requires done dependencies and is re-evaluated after each verdict', async () => {
+  const { p, store } = await verifyProject([
+    { id: 'SPEC-001', status: 'built' },
+    { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'] },
+    { id: 'SPEC-003', status: 'built', dependsOn: ['SPEC-002'] },
+    { id: 'SPEC-004', status: 'done' },
+  ]);
+  try {
+    let ctx = await context(p, store);
+    assert.deepEqual(verificationCandidates(ctx.index, ctx.goal), {
+      eligible: ['SPEC-001'],
+      waiting: [{ id: 'SPEC-002', blockedBy: ['SPEC-001'] }, { id: 'SPEC-003', blockedBy: ['SPEC-002'] }],
+    });
+    await recordVerdict({ ...ctx, specId: 'SPEC-001', verdict: 'pass', note: '', by: BY });
+    ctx = await context(p, store);
+    assert.deepEqual(verificationCandidates(ctx.index, ctx.goal), { eligible: ['SPEC-002'], waiting: [{ id: 'SPEC-003', blockedBy: ['SPEC-002'] }] });
+    await recordVerdict({ ...ctx, specId: 'SPEC-002', verdict: 'fail', note: 'broken', by: BY });
+    ctx = await context(p, store);
+    assert.deepEqual(verificationCandidates(ctx.index, ctx.goal), { eligible: [], waiting: [] });
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('preconditions refuse: no TTY, interrupted goal states, missing identity, dirty tree, wrong branch', async (t) => {
+  /**
+   * The checks under the lock, as verify runs them.
+   * @param {TestProject} p @param {Store} store @param {boolean} [isTTY]
+   */
+  const check = async (p, store, isTTY = true) => {
+    const startup = await sharedStartup({ repo: p.dir, store, config: await loadConfig(p.dir) });
+    try {
+      return await checkVerifyPreconditions({ repo: p.dir, store, state: startup.state, isTTY });
+    } finally {
+      await startup.release();
+    }
+  };
+  /** @param {(o: {p: TestProject, store: Store}) => Promise<void>} body @param {Partial<State>} [extra] */
+  const withProject = async (body, extra) => {
+    const o = await verifyProject([{ id: 'SPEC-001', status: 'built' }], extra);
+    try {
+      await body(o);
+    } finally {
+      await o.p.cleanup();
+    }
+  };
+
+  for (const status of /** @type {const} */ (['idle', 'awaiting-verification', 'done'])) {
+    await t.test(`${status} is accepted and gives the author identity`, () => withProject(async ({ p, store }) => {
+      assert.deepEqual(await check(p, store), { by: BY });
+    }, { status }));
+  }
+  await t.test('no TTY', () => withProject(async ({ p, store }) => {
+    await assert.rejects(check(p, store, false), refusal(/human verification needs a human at the terminal/));
+  }));
+  for (const status of /** @type {const} */ (['running', 'paused', 'breaker', 'failed'])) {
+    await t.test(`${status} points to nyitl resume`, () => withProject(async ({ p, store }) => {
+      await assert.rejects(check(p, store), refusal(new RegExp(`GOAL-test is ${status}.*nyitl resume`)));
+    }, { status }));
+  }
+  await t.test('the lock must be held', () => withProject(async ({ p, store }) => {
+    await assert.rejects(checkVerifyPreconditions({ repo: p.dir, store, state: await readState(store), isTTY: true }), refusal(/run lock/));
+  }));
+  await t.test('no state', () => withProject(async ({ p, store }) => {
+    await rm(store.paths.state);
+    await assert.rejects(check(p, store), refusal(/nyitl run/));
+  }));
+  await t.test('missing identity', () => withProject(async ({ p, store }) => {
+    await p.git('config', '--unset', 'user.name');
+    await p.git('config', '--unset', 'user.email');
+    await assert.rejects(check(p, store), refusal(/author identity.*user\.name/));
+  }));
+  await t.test('dirty tree', () => withProject(async ({ p, store }) => {
+    await p.write('notes.txt', 'untracked\n');
+    await assert.rejects(check(p, store), refusal(/clean/));
+  }));
+  await t.test('wrong branch', () => withProject(async ({ p, store }) => {
+    await p.git('switch', '-q', '-c', 'elsewhere');
+    await assert.rejects(check(p, store), refusal(/runs on main/));
+  }));
+});
+
+test('a rejected verdict commit restores preVerifyHead and records nothing', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'] }]);
+  try {
+    await writeHook(p, 'pre-commit', '#!/bin/sh\necho junk > hook-junk.txt\n');
+    await writeHook(p, 'commit-msg', '#!/bin/sh\necho "rejected by policy" >&2\nexit 1\n');
+    const head = await headSha(p.dir);
+    await assert.rejects(
+      recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'fail', note: 'the page is blank', by: BY }),
+      refusal(/rejected by policy[\s\S]*the page is blank/),
+    );
+    assert.equal(await headSha(p.dir), head);
+    assert.equal(await p.git('status', '--porcelain', '--untracked-files=all'), '');
+    assert.equal(await statusOf(p, 'SPEC-001'), 'built');
+    assert.equal(await statusOf(p, 'SPEC-002'), 'built');
+    const s = await readState(store);
+    assert.equal(s.verifying, null);
+    assert.equal(s.status, 'awaiting-verification');
+    assert.equal(s.specs['SPEC-001'].round, 1);
+    assert.equal(existsSync(store.paths.receipts('SPEC-001')), false);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+/**
+ * Persists a `verifying` entry as step 1 does.
+ * @param {Store} store @param {Partial<import('../../../packages/core/src/types.mjs').Verifying> & {preVerifyHead: string}} v
+ */
+async function persistVerifying(store, v) {
+  const s = await readState(store);
+  s.verifying = { spec: 'SPEC-001', round: 1, verdict: 'fail', note: 'n', by: BY, reopened: [], ...v };
+  await store.writeState(s);
+}
+
+test('crash before the commit rolls back without git clean, keeping an untracked human file', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
+  try {
+    const head = /** @type {string} */ (await headSha(p.dir));
+    await persistVerifying(store, { preVerifyHead: head });
+    await p.write('specs/SPEC-001.md', (await p.read('specs/SPEC-001.md')).replace('status: built', 'status: ready'));
+    await p.git('add', '-A');
+    await p.write('notes/after-crash.txt', 'written by the human after the crash\n');
+    /** @type {string[]} */
+    const lines = [];
+    const startup = await sharedStartup({ repo: p.dir, store, config: await loadConfig(p.dir), log: (l) => lines.push(l) });
+    await startup.release();
+    assert.ok(lines.some((l) => /SPEC-001: rolledBack/.test(l)), lines.join('\n'));
+    assert.equal(startup.state?.verifying, null);
+    assert.equal(await headSha(p.dir), head);
+    assert.equal(await statusOf(p, 'SPEC-001'), 'built');
+    assert.equal(await p.git('diff', '--cached', '--name-only'), '');
+    assert.equal(await p.exists('notes/after-crash.txt'), true);
+    assert.equal(existsSync(store.paths.receipts('SPEC-001')), false);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('crash after the commit replays idempotently', async () => {
+  const earlier = { spec: 'SPEC-001', round: 1, note: 'first try' };
+  const roundTwo = { round: 2, roundStart: { iterations: 2, tokens: 10, costUsd: 0.1 }, iterations: 4, tokens: 30, costUsd: 0.3, reopenFeedback: [earlier] };
+  const { p, store } = await verifyProject([
+    { id: 'SPEC-001', status: 'built', extra: roundTwo },
+    { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'], extra: roundTwo },
+  ]);
+  try {
+    const crashing = { ...store, writeVerificationReceipt: async () => { throw new Error('crash after the commit'); } };
+    await assert.rejects(recordVerdict({ ...(await context(p, store)), store: crashing, specId: 'SPEC-001', verdict: 'fail', note: 'second try', by: BY }), /crash after the commit/);
+    const config = await loadConfig(p.dir);
+    assert.notEqual((await readState(store)).verifying, null, 'the crash left the entry behind');
+    assert.equal(await reconcileVerifying({ repo: p.dir, store, config, state: await readState(store) }), 'replayed');
+    assert.equal(await reconcileVerifying({ repo: p.dir, store, config, state: await readState(store) }), 'none');
+    const s = await readState(store);
+    const added = { spec: 'SPEC-001', round: 2, note: 'second try' };
+    for (const id of ['SPEC-001', 'SPEC-002']) {
+      assert.equal(s.specs[id].round, 3, id);
+      assert.deepEqual(s.specs[id].reopenFeedback, [earlier, added], id);
+      assert.deepEqual(s.specs[id].roundStart, { iterations: 4, tokens: 30, costUsd: 0.3 }, id);
+    }
+    assert.equal(s.verifying, null);
+    assert.equal(s.status, 'idle');
+    const receipt = await readVerification(store, 'SPEC-001', 2);
+    assert.equal(receipt.commit, await headSha(p.dir));
+    assert.deepEqual(receipt.reopened, ['SPEC-002']);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a half-written spec file does not block rollback', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
+  try {
+    const head = /** @type {string} */ (await headSha(p.dir));
+    const committed = await p.read('specs/SPEC-001.md');
+    await persistVerifying(store, { preVerifyHead: head });
+    await p.write('specs/SPEC-001.md', '---\nid: SPEC-0');
+    assert.equal(await reconcileVerifying({ repo: p.dir, store, config: await loadConfig(p.dir), state: await readState(store) }), 'rolledBack');
+    assert.equal(await p.read('specs/SPEC-001.md'), committed);
+    assert.equal((await readState(store)).verifying, null);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('findBuiltCommit picks the closure commit of the right spec and round when several specs were built', async () => {
+  const { p } = await verifyProject([{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built' }]);
+  try {
+    /** @param {string} message */
+    const commit = async (message) => {
+      await p.git('commit', '-q', '--allow-empty', '-m', message);
+      return p.git('rev-parse', 'HEAD');
+    };
+    const one1 = await commit('feat: one\n\nNyitl-Spec: SPEC-001\nNyitl-Round: 1\nNyitl-Iterations: 2');
+    const two1 = await commit('feat: two\n\nNyitl-Spec: SPEC-002\nNyitl-Round: 1\nNyitl-Iterations: 1');
+    await commit('chore: reopen SPEC-001 after human verification\n\nNyitl-Spec: SPEC-001\nNyitl-Round: 1\nNyitl-Verification: fail');
+    const one2 = await commit('feat: one again\n\nNyitl-Spec: SPEC-001\nNyitl-Round: 2\nNyitl-Iterations: 1');
+    await commit('chore: verify SPEC-002\n\nNyitl-Spec: SPEC-002\nNyitl-Round: 1\nNyitl-Verification: pass');
+    assert.equal(await findBuiltCommit(p.dir, 'SPEC-001', 1), one1);
+    assert.equal(await findBuiltCommit(p.dir, 'SPEC-001', 2), one2);
+    assert.equal(await findBuiltCommit(p.dir, 'SPEC-002', 1), two1);
+    assert.equal(await findBuiltCommit(p.dir, 'SPEC-002', 2), null);
+    assert.equal(await findBuiltCommit(p.dir, 'SPEC-003', 1), null);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+/**
+ * Builds a spec, fails its verification, then runs the reopened round with a
+ * spy auditor: the real path from a verdict to the next prompt.
+ * @param {string} note
+ */
+async function reopenAndRebuild(note) {
+  const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
+  const promptFile = join(probeDir, 'prompt.md');
+  const p = await makeProject({
+    specs: [specText({ allow: ['src/**'], verifyTest: OK })],
+    scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }], [{ savePrompt: promptFile }, { write: 'src/extra.txt', content: 'fixed' }]] },
+  });
+  const store = createStore(p.dir);
+  const built = await runGoal({ cwd: p.dir, log: () => {} });
+  assert.equal(built.exitCode, 4, built.message);
+  await recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'fail', note, by: BY });
+  /** @type {unknown[]} */
+  const seen = [];
+  /** @type {import('../../../packages/core/src/types.mjs').Gate} */
+  const auditorGate = { name: 'auditor', run: async (ctx) => { seen.push(ctx.reopenFeedback); return { status: 'skip', details: 'spy' }; } };
+  const again = await runGoal({ cwd: p.dir, log: () => {}, deps: { auditorGate } });
+  assert.equal(again.exitCode, 4, again.message);
+  return {
+    p, store, seen, prompt: await readFile(promptFile, 'utf8'),
+    async cleanup() {
+      await p.cleanup();
+      await rm(probeDir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('the next iteration prompt of a reopened spec starts with the note, and the gate ctx carries it', async () => {
+  const note = 'The value shows up blank on the status page.';
+  const r = await reopenAndRebuild(note);
+  try {
+    const at = r.prompt.indexOf('# HUMAN VERIFICATION FAILED');
+    assert.ok(at >= 0, 'the feedback section is there');
+    const feedback = r.prompt.slice(at);
+    assert.ok(feedback.includes(`## SPEC-001, round 1\n\n${note}`), 'the note is verbatim');
+    const receiptAt = r.prompt.indexOf('# Last receipt');
+    assert.ok(receiptAt === -1 || receiptAt > at, 'the note comes before any machine feedback');
+    assert.deepEqual(r.seen, [[{ spec: 'SPEC-001', round: 1, note }]]);
+  } finally {
+    await r.cleanup();
+  }
+});
+
+test('reopenFeedback is cleared when the spec is built again', async () => {
+  const r = await reopenAndRebuild('Still wrong.');
+  try {
+    const s = await readState(r.store);
+    assert.equal(s.specs['SPEC-001'].status, 'built');
+    assert.equal(s.specs['SPEC-001'].round, 2);
+    assert.deepEqual(s.specs['SPEC-001'].reopenFeedback, []);
+    assert.equal(s.specs['SPEC-001'].builtCommit, await headSha(r.p.dir));
+    assert.equal(await findBuiltCommit(r.p.dir, 'SPEC-001', 2), await headSha(r.p.dir));
+  } finally {
+    await r.cleanup();
+  }
+});
+
+test('onSpecVerified exceptions land in the verification receipt', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built' }]);
+  try {
+    const ctx = await context(p, store);
+    /** @type {unknown[][]} */
+    const calls = [];
+    ctx.config = { ...ctx.config, hooks: { ...ctx.config.hooks, onSpecVerified: (c, receipt) => { calls.push([c.spec, receipt.verdict]); } } };
+    await recordVerdict({ ...ctx, specId: 'SPEC-001', verdict: 'pass', note: '', by: BY });
+    assert.deepEqual(calls, [['SPEC-001', 'pass']]);
+    assert.deepEqual((await readVerification(store, 'SPEC-001', 1)).warnings, []);
+    const next = await context(p, store);
+    next.config = { ...next.config, hooks: { ...next.config.hooks, onSpecVerified: () => { throw new Error('boom'); } } };
+    await recordVerdict({ ...next, specId: 'SPEC-002', verdict: 'pass', note: '', by: BY });
+    assert.deepEqual((await readVerification(store, 'SPEC-002', 1)).warnings, ['hook onSpecVerified failed: boom']);
+    const s = await readState(store);
+    assert.equal(s.specs['SPEC-002'].status, 'done', 'the verdict stands');
+    assert.equal(s.status, 'done');
+  } finally {
+    await p.cleanup();
+  }
+});
