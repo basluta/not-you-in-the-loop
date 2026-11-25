@@ -2,7 +2,7 @@
 id: SPEC-001
 title: External Auditor gate
 kind: task
-status: draft
+status: ready
 depends_on: []
 context_files: []
 commit:
@@ -39,4 +39,4 @@ The Auditor reads the full diff of the round against the constitution and the sp
 
 ## Human verification
 
-**Objective:** TODO(human)
+**Objective:** On a throwaway repo I run `nyitl run` on a spec whose builder makes the tests pass but ignores one requirement, and I see the auditor fail the iteration with a finding that names it. Then I set the auditor to the builder's adapter and model, and I see the warning `maker and checker share a brain` in the receipt.
