@@ -606,14 +606,20 @@ Manual watcher takeover belongs to SPEC-002, which will use `mode` and `watcherP
   "id": "GOAL-bootstrap",
   "title": "Complete nyitl beyond the hand-built core",
   "budget": { "max_tokens": 5000000, "max_usd": 50 },
-  "specs": ["SPEC-001", "SPEC-002", "SPEC-003", "SPEC-004", "SPEC-005", "SPEC-006"]
+  "specs": [
+    "SPEC-001", "SPEC-002", "SPEC-003", "SPEC-004", "SPEC-005", "SPEC-006",
+    "SPEC-007", "SPEC-008", "SPEC-009", "SPEC-010", "SPEC-011", "SPEC-012",
+    "SPEC-013", "SPEC-014", "SPEC-015", "SPEC-016", "SPEC-017"
+  ]
 }
 ```
 
 `budget` here is goal-wide and cumulative. One pass over this goal is a sprint: it ends when the owner has given a verdict on every spec the machine built. Specs are found through the index; dependencies live only in frontmatter:
 - SPEC-001, 002, 003 and 004 have no dependencies;
 - SPEC-005 depends on SPEC-004;
-- SPEC-006 depends on SPEC-003.
+- SPEC-006 depends on SPEC-003 and SPEC-016.
+
+**Amended by the owner on 2026-11-25.** The goal also holds the plugin system (SPEC-007…011, `2026-11-24-plugin-extension-system-design.md`), the intake bundles, client approval and planner (SPEC-012…015, `2026-11-25-intake-approval-planner-design.md`) and persona generation (SPEC-016…017, `2026-11-25-agentic-personas-plugin-design.md`). SPEC-006 moves into the `nyitl:personas` plugin package, and so depends on SPEC-016.
 
 SPEC-000 is `kind: master`. GOAL.json is human-owned.
 
