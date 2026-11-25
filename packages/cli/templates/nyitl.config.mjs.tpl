@@ -2,7 +2,7 @@
 // repository. Edit it freely: init never overwrites it without --force.
 export default {
   // The agentic CLI that builds each spec: claude, codex, agy or command.
-  builder: { adapter: {{builder}} },
+  builder: { adapter: {{builder}}{{builderOptions}} },
   paths: { specs: {{specs}} },
   // The project's own rules: added to every prompt, never edited by an agent.
   context: { files: {{contextFiles}} },

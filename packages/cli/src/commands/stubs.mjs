@@ -1,7 +1,7 @@
 // Commands planned in GOAL.json but not built yet: each names its spec.
 
 /** @type {Record<string, string>} */
-export const STUBS = { watch: 'SPEC-002', persona: 'SPEC-006', ui: 'SPEC-005' };
+export const STUBS = { watch: 'SPEC-002', persona: 'SPEC-006', ui: 'SPEC-004' };
 
 /**
  * @param {string} name

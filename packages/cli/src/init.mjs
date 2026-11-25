@@ -1,13 +1,15 @@
 // `nyitl init` (design §5.12): writes the project files from the templates,
 // filled from a scan of the repository. It never overwrites a file without
 // `force`, and adds `.nyitl/` to .gitignore once.
-import { readFile, writeFile, lstat } from 'node:fs/promises';
+import { readFile, lstat } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { scanProject, writeFileAtomic } from '@nyitl/core';
 import { UsageError } from './options.mjs';
 
 const TEMPLATES = new URL('../templates/', import.meta.url);
 const BUILDERS = /** @type {const} */ (['claude', 'codex', 'agy']);
+/** agy needs an explicit model; this is the Gemini model nyitl's own auditor uses. */
+const AGY_MODEL = 'gemini-4-neon-xhigh';
 
 /**
  * True when anything sits at `path`, a broken symbolic link included; only a
@@ -32,7 +34,8 @@ async function exists(path) {
 function specsPath(dir) {
   const p = posix.normalize(dir.replaceAll('\\', '/')).replace(/\/+$/, '');
   const first = p.split('/')[0];
-  if (dir.trim() === '' || p === '.' || p.startsWith('/') || first === '..' || first === '.git' || first === '.nyitl' || /[*?{}]/.test(p)) {
+  // The same rules as paths.specs in loadConfig: no surrounding spaces, no glob or escape characters.
+  if (dir.trim() === '' || dir !== dir.trim() || p === '.' || p.startsWith('/') || first === '..' || first === '.git' || first === '.nyitl' || /[*?[\]{}!\\]/.test(p)) {
     throw new UsageError(`--specs-dir must be a path inside the repository, not ${JSON.stringify(dir)}`);
   }
   return p;
@@ -64,7 +67,7 @@ async function ensureIgnored(repoRoot) {
   // Git ignores unescaped trailing spaces in a pattern, never leading ones.
   const lines = text.split(/\r?\n/).map((l) => l.replace(/(?<!\\) +$/, ''));
   if (lines.some((l) => ['.nyitl', '.nyitl/', '/.nyitl', '/.nyitl/'].includes(l))) return false;
-  await writeFile(path, `${text}${text === '' || text.endsWith('\n') ? '' : '\n'}.nyitl/\n`);
+  await writeFileAtomic(path, `${text}${text === '' || text.endsWith('\n') ? '' : '\n'}.nyitl/\n`);
   return true;
 }
 
@@ -80,6 +83,7 @@ export async function runInit({ repoRoot, force = false, specsDir = 'specs', has
   const j = JSON.stringify;
   const values = {
     builder: j(builder ?? 'claude'),
+    builderOptions: builder === 'agy' ? `, options: { model: ${j(AGY_MODEL)} }` : '',
     specs: j(specs),
     contextFiles: j(scan.contextFiles),
     tamperWatch: j(scan.hooks.tamperWatch),
@@ -118,6 +122,7 @@ export async function runInit({ repoRoot, force = false, specsDir = 'specs', has
   if (await ensureIgnored(repoRoot)) created.push('.gitignore');
 
   const reminders = [...scan.warnings];
+  if (builder === 'agy') reminders.push(`the agy builder runs ${AGY_MODEL}: change builder.options.model in nyitl.config.mjs if your account uses another model`);
   if (!builder) reminders.push('no builder CLI (claude, codex or agy) was found on PATH: install one, or set builder.adapter in nyitl.config.mjs');
   reminders.push(`${specs}/SPEC-001.md is a draft: write its requirements, its scope and, in your own words, its human verification objective before setting it ready`);
   reminders.push('commit the generated files before nyitl run');

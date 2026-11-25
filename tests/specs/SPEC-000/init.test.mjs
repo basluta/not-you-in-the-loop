@@ -262,7 +262,7 @@ test('nyitl init --force --specs-dir goes through the CLI, and a second run keep
 test('--specs-dir refuses paths that are not plain folders inside the repository', async () => {
   const repo = await makeRepo();
   try {
-    for (const dir of ['', '   ', '.', '..', '../x', '/abs', '.git', '.git/specs', '.nyitl', '.nyitl/specs', 'specs/{a,b}', 'specs/*', 'spe?cs']) {
+    for (const dir of ['', '   ', '.', '..', '../x', '/abs', '.git', '.git/specs', '.nyitl', '.nyitl/specs', 'specs/{a,b}', 'specs/*', 'spe?cs', 'specs[1]', ' specs ', 'spe!cs']) {
       await assert.rejects(runInit({ repoRoot: repo.dir, specsDir: dir, hasCommand: none }), /--specs-dir must be/, JSON.stringify(dir));
     }
     assert.equal(await repo.exists('nyitl.config.mjs'), false, 'nothing was written');
@@ -398,5 +398,37 @@ test('the default CLI lookup finds executable files on PATH only', async () => {
     process.env.PATH = saved;
     await f.cleanup();
     await rm(bin, { recursive: true, force: true });
+  }
+});
+
+test('an agy builder gets a model, so the generated config runs', async () => {
+  const repo = await makeRepo({ files: { 'package.json': JSON.stringify({ name: 'app', scripts: { test: 'node --test' } }), 'package-lock.json': '{}\n' } });
+  try {
+    const r = await runInit({ repoRoot: repo.dir, hasCommand: async (name) => name === 'agy' });
+    const config = await loadConfig(repo.dir);
+    assert.equal(config.builder.adapter, 'agy');
+    assert.equal(config.builder.options?.model, 'gemini-4-neon-xhigh');
+    const { getAdapter } = await import('../../../packages/core/src/adapters/index.mjs');
+    assert.doesNotThrow(() => getAdapter('agy', config.builder.options));
+    assert.ok(r.reminders.some((l) => l.includes('builder.options.model')), r.reminders.join('\n'));
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('init replaces a symlinked .gitignore instead of writing through it', async () => {
+  const repo = await makeRepo();
+  const outside = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-outside-')));
+  try {
+    await writeFile(join(outside, 'ignore'), 'node_modules/\n');
+    await rm(join(repo.dir, '.gitignore'));
+    await symlink(join(outside, 'ignore'), join(repo.dir, '.gitignore'));
+    await runInit({ repoRoot: repo.dir, hasCommand: none });
+    assert.equal(await readFile(join(outside, 'ignore'), 'utf8'), 'node_modules/\n', 'the link target is untouched');
+    assert.equal((await lstat(join(repo.dir, '.gitignore'))).isSymbolicLink(), false);
+    assert.equal(await repo.read('.gitignore'), 'node_modules/\n.nyitl/\n');
+  } finally {
+    await repo.cleanup();
+    await rm(outside, { recursive: true, force: true });
   }
 });

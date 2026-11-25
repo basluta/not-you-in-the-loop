@@ -60,11 +60,11 @@ Local and gitignored. Git keeps the final commits, the checkpoints under `refs/n
 
 ## Status
 
-The hand-built bootstrap core (loop, gates, goal runner, pause and resume, human verification, CLI and `init`) is described by the master spec `specs/SPEC-000-core-architecture.md`. Everything else is built by `nyitl` itself through `specs/GOAL.json`. Every spec below is a `draft` until the owner declares its objective and writes its locked tests:
+The hand-built bootstrap core (loop, gates, goal runner, pause and resume, human verification, CLI and `init`) is described by the master spec `specs/SPEC-000-core-architecture.md`. Everything else is built by `nyitl` itself through `specs/GOAL.json`. A spec runs once the owner has declared its objective and its locked tests exist; until then it is a `draft`:
 
 | Spec | What it builds |
 |---|---|
-| SPEC-001 | External Auditor gate (locked tests written) |
+| SPEC-001 | External Auditor gate: `ready`, with its locked tests and the owner's objective |
 | SPEC-002 | Manual SDD watcher (`nyitl watch`) |
 | SPEC-003 | DB truth gate |
 | SPEC-004 | Local control server (`nyitl ui`, REST and SSE on `localhost:4321`) |

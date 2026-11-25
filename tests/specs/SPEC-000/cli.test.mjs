@@ -99,7 +99,7 @@ test('unknown commands and flags exit 1 with usage', async () => {
 test('stub commands name their spec', async () => {
   const dir = await plainDir();
   try {
-    for (const [cmd, spec] of [['watch', 'SPEC-002'], ['persona', 'SPEC-006'], ['ui', 'SPEC-005']]) {
+    for (const [cmd, spec] of [['watch', 'SPEC-002'], ['persona', 'SPEC-006'], ['ui', 'SPEC-004']]) {
       const { io, out, err } = scriptedIo(dir);
       assert.equal(await main([cmd], io), 1, cmd);
       assert.equal(err.text, `nyitl ${cmd} is not implemented yet, see ${spec}\n`);
@@ -107,7 +107,7 @@ test('stub commands name their spec', async () => {
     }
     const flagged = scriptedIo(dir);
     assert.equal(await main(['ui', '--port', '3000', 'extra'], flagged.io), 1);
-    assert.equal(flagged.err.text, 'nyitl ui is not implemented yet, see SPEC-005\n', 'flags do not hide the stub message');
+    assert.equal(flagged.err.text, 'nyitl ui is not implemented yet, see SPEC-004\n', 'flags do not hide the stub message');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
