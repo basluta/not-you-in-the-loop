@@ -17,7 +17,7 @@ export { LockHeldError, isPidAlive, newSpecState, newState, createStore } from '
 export { runProcess, shellArgv } from './process.mjs';
 export {
   GitError, git, repoRootOf, headSha, currentBranch, isClean, gitPath, inProgressOps, isAncestor, treeOf,
-  tempIndexDiff, worktreeTree, treeDiff, fullDiff, checkpointCommit, updateRef, commitTrailers, commitsBetween,
+  tempIndexDiff, worktreeTree, worktreeScan, treeDiff, fullDiff, checkpointCommit, updateRef, commitTrailers, commitsBetween,
   hookRun, authorIdent,
 } from './git.mjs';
 export {

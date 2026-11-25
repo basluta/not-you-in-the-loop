@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { lstat, readlink, access } from 'node:fs/promises';
 import { join } from 'node:path';
 import { matchAny } from '../glob.mjs';
-import { git, treeDiff, worktreeTree } from '../git.mjs';
+import { git, treeDiff, worktreeScan } from '../git.mjs';
 import { checkTamper } from '../tamper.mjs';
 import { scopeViolations, restorePaths, isCaseInsensitive, describeViolations } from './scope.mjs';
 
@@ -17,7 +17,26 @@ import { scopeViolations, restorePaths, isCaseInsensitive, describeViolations } 
 /** @typedef {import('../state-store.mjs').Store} Store */
 
 /**
- * Locked files that differ from HEAD: deleted, replaced by another kind of
+ * True when an ancestor directory of `rel` is a symbolic link or not a
+ * directory, so inspecting `rel` would read something outside the tree.
+ * @param {string} repo
+ * @param {string} rel
+ */
+async function hasBadAncestor(repo, rel) {
+  const parts = rel.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    try {
+      if (!(await lstat(join(repo, ...parts.slice(0, i)))).isDirectory()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Locked files that differ from HEAD: behind a symlinked or replaced parent,
+ * deleted, replaced by another kind of
  * entry (directory, FIFO, symlink), unreadable, or with other content. Regular
  * files are hashed the way git compares them (with the repository's filters),
  * and never opened unless they are readable regular files.
@@ -39,6 +58,10 @@ async function modifiedLockedFiles(repo, locked) {
     const path = record.slice(tab + 1);
     if (type !== 'blob' || !matchAny(locked, path, ci)) continue;
     const abs = join(repo, path);
+    if (await hasBadAncestor(repo, path)) {
+      out.push(path);
+      continue;
+    }
     let st;
     try {
       st = await lstat(abs);
@@ -99,14 +122,19 @@ export async function runSideEffectsGate({ repo, store, config, spec, goalPath, 
   // Locked files go back first, so whatever replaced them cannot disturb the tree scan.
   await restorePaths(repo, lockedChanged);
 
-  const changed = await treeDiff(repo, postScopeTree, await worktreeTree(repo, store.paths.tmp));
+  const scan = await worktreeScan(repo, store.paths.tmp);
+  // Entries git cannot record (unreadable files, FIFOs) were deleted by the scan; verify made them.
+  for (const path of scan.removedSpecial) violations.push({ path, rule: 'special-file' });
+  const changed = await treeDiff(repo, postScopeTree, scan.tree);
   const scope = await scopeViolations({ repo, spec, config, goalPath, changedFiles: changed });
   const fold = (/** @type {string} */ p) => (ci ? p.toLowerCase() : p);
   const changedLocked = new Set(lockedChanged.map(fold));
   for (const v of scope.violations) {
     if (!(v.rule === 'locked' && changedLocked.has(fold(/** @type {string} */ (v.path))))) violations.push(v);
   }
-  await restorePaths(repo, scope.restore);
+  // Out-of-scope paths in the post-Scope tree equal HEAD; restoring from it also
+  // keeps the builder's in-scope edits when verify renamed them away.
+  await restorePaths(repo, scope.restore, { source: postScopeTree });
 
   const failed = violations.length > 0;
   return {

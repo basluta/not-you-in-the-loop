@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { rm } from 'node:fs/promises';
 import { makeRepo } from '../../helpers/repo.mjs';
 import { specText } from '../../helpers/spec-text.mjs';
 import { runTestGate } from '../../../packages/core/src/gates/test.mjs';
@@ -317,4 +318,68 @@ test('custom gates: ctx is forwarded, returned failures stop, skips do not, unna
   ac.abort();
   const aborted = await runCustomGates([{ name: 'z', run: async () => ({ status: 'pass', details: 'ran' }) }], /** @type {any} */ ({ signal: ac.signal }));
   assert.deepEqual(aborted.map((r) => [r.status, r.details]), [['skip', 'aborted']]);
+});
+
+/**
+ * A gates fixture where the builder already edited src/a.txt in scope before
+ * the post-Scope tree was taken.
+ */
+async function builderFixture() {
+  const repo = await makeRepo({ files: { 'src/a.txt': 'a\n', 'tests/locked.test.mjs': 'locked\n', 'README.md': 'readme\n' } });
+  const text = specText({ allow: ['src/**', 'tests/**'], locked: ['tests/locked.test.mjs'] });
+  const spec = { id: 'SPEC-001', path: 'specs/SPEC-001.md', text, parsed: parseSpec(text) };
+  const config = resolveConfig({});
+  const store = createStore(repo.dir);
+  await store.writeState(newState({ goalId: 'G', branch: 'main', runOptions: { goalPath: 'specs/GOAL.json', targetSpec: null, adapter: null, maxIterations: null, maxUsd: null } }));
+  const snapshot = await takeSnapshot({ repo: repo.dir, store, config, spec: 'SPEC-001', iteration: 1 });
+  await repo.write('src/a.txt', 'builder work\n');
+  const postScopeTree = await worktreeTree(repo.dir, store.paths.tmp);
+  /** @param {string} command */
+  const verify = async (command) => {
+    await runTestGate({ repo: repo.dir, commands: { test: command }, timeoutMs: 30000, signal: new AbortController().signal });
+    return runSideEffectsGate({ repo: repo.dir, store, config, spec, goalPath: 'specs/GOAL.json', snapshot, postScopeTree });
+  };
+  return { repo, verify };
+}
+
+test('verify renaming an in-scope builder file out of scope keeps the builder edit', async () => {
+  const f = await builderFixture();
+  try {
+    const s = await f.verify('mkdir -p docs && mv src/a.txt docs/a.txt');
+    assert.equal(s.result.status, 'fail');
+    assert.equal(await f.repo.read('src/a.txt'), 'builder work\n', 'restored to the post-Scope tree, not HEAD');
+    assert.equal(await f.repo.exists('docs/a.txt'), false);
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('a locked file behind a symlinked parent counts as modified, and the link target survives', async () => {
+  const f = await builderFixture();
+  const { mkdtemp, readFile, lstat } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const outside = await mkdtemp(join(tmpdir(), 'nyitl-outside-'));
+  try {
+    const s = await f.verify(`cp tests/locked.test.mjs ${JSON.stringify(outside)}/ && rm -rf tests && ln -s ${JSON.stringify(outside)} tests`);
+    assert.equal(s.result.status, 'fail');
+    assert.ok(s.violations.some((v) => v.path === 'tests/locked.test.mjs' && v.rule === 'locked-modified'), JSON.stringify(s.violations));
+    assert.equal(await readFile(join(outside, 'locked.test.mjs'), 'utf8'), 'locked\n', 'the copy outside is untouched');
+    assert.equal((await lstat(join(f.repo.dir, 'tests'))).isDirectory(), true);
+    assert.equal(await f.repo.read('tests/locked.test.mjs'), 'locked\n');
+  } finally {
+    await f.repo.cleanup();
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('an unreadable out-of-scope file left by verify fails the side-effect check', async (t) => {
+  if (process.getuid?.() === 0) return t.skip('root reads any file');
+  const f = await builderFixture();
+  try {
+    const s = await f.verify('mkdir -p docs && echo secret > docs/s.txt && chmod 000 docs/s.txt');
+    assert.equal(s.result.status, 'fail', s.result.details);
+    assert.ok(s.violations.some((v) => v.path === 'docs/s.txt'), JSON.stringify(s.violations));
+  } finally {
+    await f.repo.cleanup();
+  }
 });

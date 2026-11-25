@@ -81,7 +81,7 @@
  * @property {string} [oldPath]
  */
 
-/** @typedef {'outside-allow'|'deny'|'locked'|'global-deny'|'agent-commit'|'nyitl-state'|'nyitl-added'|'locked-modified'|'verify-commit'} ViolationRule */
+/** @typedef {'outside-allow'|'deny'|'locked'|'global-deny'|'agent-commit'|'nyitl-state'|'nyitl-added'|'locked-modified'|'verify-commit'|'special-file'} ViolationRule */
 
 /**
  * @typedef {object} Violation

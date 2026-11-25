@@ -339,3 +339,36 @@ test('special files that git cannot record are removed and reported, not fatal',
     await repo.cleanup();
   }
 });
+
+test('the temp index survives many unreadable files', async (t) => {
+  if (process.getuid?.() === 0) return t.skip('root reads any file');
+  const repo = await makeRepo({ files: { 'a.txt': 'a\n' } });
+  try {
+    for (let i = 0; i < 6; i++) {
+      await repo.write(`locked-${i}.txt`, 'x\n');
+      await chmod(join(repo.dir, `locked-${i}.txt`), 0o000);
+    }
+    const diff = await tempIndexDiff(repo.dir, tmp(repo));
+    assert.equal(diff.removedSpecial.length, 6);
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('git() ignores GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE inherited from the environment', async () => {
+  const repo = await makeRepo({ files: { 'a.txt': 'a\n' } });
+  const saved = { GIT_DIR: process.env.GIT_DIR, GIT_WORK_TREE: process.env.GIT_WORK_TREE, GIT_INDEX_FILE: process.env.GIT_INDEX_FILE };
+  try {
+    process.env.GIT_DIR = join(repo.dir, 'not-a-git-dir');
+    process.env.GIT_WORK_TREE = join(repo.dir, 'nowhere');
+    process.env.GIT_INDEX_FILE = join(repo.dir, 'bogus-index');
+    assert.equal(await isClean(repo.dir), true);
+    assert.ok(await headSha(repo.dir));
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await repo.cleanup();
+  }
+});

@@ -280,3 +280,37 @@ test('the first matching rule names the violation; renames out of allow restore 
     await g.repo.cleanup();
   }
 });
+
+test('restorePaths never follows a symlink that replaced a tracked directory', async () => {
+  const f = await fixture();
+  const { mkdtemp, writeFile, symlink, readFile, lstat } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const outside = await mkdtemp(join(tmpdir(), 'nyitl-outside-'));
+  try {
+    await writeFile(join(outside, 'a.txt'), 'outside data\n');
+    await rm(join(f.repo.dir, 'src'), { recursive: true, force: true });
+    await symlink(outside, join(f.repo.dir, 'src'));
+    await restorePaths(f.repo.dir, ['src/a.txt', 'src/secret/k.txt', 'src']);
+    assert.equal(await readFile(join(outside, 'a.txt'), 'utf8'), 'outside data\n', 'the link target is untouched');
+    assert.equal((await lstat(join(f.repo.dir, 'src'))).isDirectory(), true, 'src is a real directory again');
+    assert.equal(await f.repo.read('src/a.txt'), 'a\n');
+    assert.equal(await f.repo.read('src/secret/k.txt'), 'key\n');
+  } finally {
+    await f.repo.cleanup();
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('restorePaths replaces a file that took the place of a tracked directory', async () => {
+  const f = await fixture();
+  const { writeFile } = await import('node:fs/promises');
+  try {
+    await rm(join(f.repo.dir, 'src'), { recursive: true, force: true });
+    await writeFile(join(f.repo.dir, 'src'), 'a file now\n');
+    // Only the denied file is listed: the blocking file itself may sit inside allow.
+    await restorePaths(f.repo.dir, ['src/secret/k.txt']);
+    assert.equal(await f.repo.read('src/secret/k.txt'), 'key\n');
+  } finally {
+    await f.repo.cleanup();
+  }
+});

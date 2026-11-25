@@ -25,6 +25,12 @@ export class GitError extends Error {
   }
 }
 
+/** Unset for every git call; callers that need one (the temp index) pass it in `opts.env`. */
+const INHERITED_GIT_VARS = {
+  GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined, GIT_COMMON_DIR: undefined,
+  GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, GIT_PREFIX: undefined,
+};
+
 /**
  * @param {string} repoRoot
  * @param {string[]} args
@@ -35,7 +41,9 @@ export function git(repoRoot, args, opts = {}) {
   return new Promise((resolvePromise, reject) => {
     const child = spawn('git', ['-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', ...args], {
       cwd: repoRoot,
-      env: { ...process.env, ...opts.env, GIT_TERMINAL_PROMPT: '0' },
+      // Repository and index variables inherited from an enclosing hook would
+      // point git elsewhere; LANGUAGE keeps the messages matched below in English.
+      env: { ...process.env, ...INHERITED_GIT_VARS, ...opts.env, GIT_TERMINAL_PROMPT: '0', LANGUAGE: 'C' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     /** @type {Buffer[]} */
@@ -212,7 +220,7 @@ async function withWorktreeIndex(repo, tmpDir, fn) {
   const removedSpecial = [];
   try {
     await git(repo, ['read-tree', 'HEAD'], { env });
-    for (let attempt = 0; ; attempt++) {
+    for (;;) {
       // Case-only renames stay visible on case-insensitive filesystems.
       const added = await git(repo, ['-c', 'core.ignorecase=false', 'add', '-A'], { env, allowFail: true });
       if (added.code === 0) break;
@@ -220,8 +228,10 @@ async function withWorktreeIndex(repo, tmpDir, fn) {
         ...[...added.stderr.matchAll(/^error: (.+): can only add regular files, symbolic links or git-directories$/gm)].map((m) => m[1]),
         ...[...added.stderr.matchAll(/^error: unable to index file '(.+)'$/gm)].map((m) => m[1]),
       ];
-      if (special.length === 0 || attempt >= 3) throw new GitError(`git add -A failed (exit ${added.code}): ${added.stderr.trim()}`, added.code, added.stderr);
-      for (const p of special) {
+      // git may report one entry per attempt; keep going while each attempt removes a new one.
+      const fresh = special.filter((p) => !removedSpecial.includes(p));
+      if (fresh.length === 0) throw new GitError(`git add -A failed (exit ${added.code}): ${added.stderr.trim()}`, added.code, added.stderr);
+      for (const p of fresh) {
         await rm(join(repo, p), { force: true });
         removedSpecial.push(p);
       }
@@ -255,6 +265,17 @@ export function tempIndexDiff(repo, tmpDir) {
  */
 export function worktreeTree(repo, tmpDir) {
   return withWorktreeIndex(repo, tmpDir, async (env) => firstLine((await git(repo, ['write-tree'], { env })).stdout));
+}
+
+/**
+ * Like `worktreeTree`, also reporting the entries git could not record and
+ * that were deleted to compute the tree.
+ * @param {string} repo
+ * @param {string} tmpDir
+ * @returns {Promise<{tree: string, removedSpecial: string[]}>}
+ */
+export function worktreeScan(repo, tmpDir) {
+  return withWorktreeIndex(repo, tmpDir, async (env, removedSpecial) => ({ tree: firstLine((await git(repo, ['write-tree'], { env })).stdout), removedSpecial }));
 }
 
 /**

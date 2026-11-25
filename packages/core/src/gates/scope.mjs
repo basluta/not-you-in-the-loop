@@ -1,7 +1,7 @@
 // The Scope gate (design §5.5 step 6.1): every changed path must be inside
 // scope.allow and outside the global deny, locked and deny lists; violating
 // paths are restored.
-import { rm, rmdir } from 'node:fs/promises';
+import { rm, rmdir, lstat } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { matchAny } from '../glob.mjs';
 import { globalDeny } from '../config.mjs';
@@ -52,6 +52,31 @@ function checkRepoPath(repo, p) {
 }
 
 /**
+ * Makes every ancestor directory of `rel` a real directory or absent: an
+ * ancestor that is a symbolic link or a file is removed itself (a link is
+ * unlinked, never followed), so no later `rm` or restore of `rel` can reach
+ * outside the repository or stop on ENOTDIR.
+ * @param {string} repo
+ * @param {string} rel
+ */
+async function clearAncestors(repo, rel) {
+  const parts = rel.split('/');
+  for (let i = 1; i < parts.length; i++) {
+    const ancestor = join(repo, ...parts.slice(0, i));
+    let st;
+    try {
+      st = await lstat(ancestor);
+    } catch (e) {
+      if (/** @type {NodeJS.ErrnoException} */ (e).code === 'ENOENT') return;
+      throw e;
+    }
+    if (st.isDirectory()) continue;
+    await rm(ancestor, { force: true });
+    return;
+  }
+}
+
+/**
  * Removes the directories left empty by deleted files, up to the repository root.
  * @param {string} repo
  * @param {string} rel
@@ -91,6 +116,7 @@ export async function restorePaths(repo, paths, opts = {}) {
   /** @type {Set<string>} */
   const toRestore = new Set();
   for (const p of new Set(paths)) {
+    await clearAncestors(repo, p);
     if (inSource.has(p)) {
       // Whatever sits there now (an unreadable file, a directory, a FIFO, a
       // symlink) goes first; the restore writes it again from the source.
@@ -107,9 +133,11 @@ export async function restorePaths(repo, paths, opts = {}) {
   // and unstage every allowed file under it.
   if (toHead && toDelete.length) await git(repo, ['update-index', '--force-remove', '-z', '--stdin'], { input: `${toDelete.join('\0')}\0` });
   for (const p of toDelete) {
+    await clearAncestors(repo, p);
     await rm(join(repo, p), { recursive: true, force: true });
     await pruneEmptyParents(repo, p);
   }
+  for (const p of toRestore) await clearAncestors(repo, p);
   await gitWithPaths(repo, ['restore', `--source=${source}`, ...(toHead ? ['--staged'] : []), '--worktree'], [...toRestore]);
 }
 
