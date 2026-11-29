@@ -209,6 +209,21 @@ test('the spec-only check keeps the spec fix the human made during a pause', asy
   }
 });
 
+test('a spec the human broke during a pause is fatal, since the agent cannot fix it', async () => {
+  const c = await closable();
+  try {
+    await c.p.write('specs/SPEC-001.md', `${await c.p.read('specs/SPEC-001.md')}\nLINT-ERROR\n`);
+    await c.p.git('add', 'specs/SPEC-001.md');
+    await c.p.git('commit', '-q', '-m', 'chore(nyitl): manual changes during pause SPEC-001', '-m', 'Nyitl-Spec: SPEC-001\nNyitl-Checkpoint: manual');
+    await hook(c.p, 'pre-commit', 'if grep -q LINT-ERROR specs/SPEC-001.md; then echo "lint: the spec"; exit 1; fi');
+    const r = await c.close();
+    assert.equal(r.outcome, 'fatal', r.output);
+    assert.match(r.output, /lint: the spec/);
+  } finally {
+    await c.p.cleanup();
+  }
+});
+
 test('a whole-tree pre-commit hook failing on the agent code is a retry, not fatal', async () => {
   const c = await closable();
   try {
