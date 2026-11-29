@@ -164,6 +164,8 @@ export async function runVerifySession({ cwd, specId, io }) {
     /** Specs recorded or skipped in this session. @type {Set<string>} */
     const settled = new Set();
     for (;;) {
+      // A Ctrl-C during the last verdict let it finish: stop before showing another candidate.
+      if (q.interrupted) throw new EndOfInput();
       const { eligible, waiting } = verificationCandidates(index, goal);
       const next = eligible.find((id) => !settled.has(id) && (!targeted || id === specId));
       if (!next) {

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, writeFile, chmod, readdir } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, writeFile, chmod, readdir, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { makeRepo, TEST_USER, TEST_EMAIL } from '../../helpers/repo.mjs';
@@ -286,6 +286,27 @@ test('diffs report symlink type changes, case-only renames and tab-led names', a
     // line where the filesystem folds case (an add) and none where it does not (R100).
     const folds = (await repo.git('config', '--bool', 'core.ignorecase').catch(() => 'false')) === 'true';
     assert.equal(d.insertions, folds ? 5 : 4);
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('where git folds case, isClean sees a case-only rename and checkpointCommit records it', async (t) => {
+  const repo = await makeRepo({ files: { 'Src/Foo.txt': 'hi\n', 'keep.txt': 'x\n' } });
+  try {
+    if ((await repo.git('config', '--bool', 'core.ignorecase').catch(() => 'false')) !== 'true') {
+      t.skip('needs a case-insensitive filesystem');
+      return;
+    }
+    // Through a temporary name, as a case-insensitive filesystem requires.
+    await rename(join(repo.dir, 'Src', 'Foo.txt'), join(repo.dir, 'Src', 'tmp'));
+    await rename(join(repo.dir, 'Src', 'tmp'), join(repo.dir, 'Src', 'foo.txt'));
+    await rename(join(repo.dir, 'Src'), join(repo.dir, 'tmp-dir'));
+    await rename(join(repo.dir, 'tmp-dir'), join(repo.dir, 'src'));
+    assert.equal(await isClean(repo.dir), false);
+    assert.ok(await checkpointCommit(repo.dir, { message: 'chore: rename', trailers: {} }), 'the rename is committed');
+    assert.deepEqual((await repo.git('ls-files')).split('\n').filter((p) => /foo/i.test(p)), ['src/foo.txt']);
+    assert.equal(await isClean(repo.dir), true);
   } finally {
     await repo.cleanup();
   }

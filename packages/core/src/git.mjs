@@ -107,7 +107,27 @@ export async function currentBranch(repo) {
  */
 export async function isClean(repo) {
   const r = await git(repo, ['status', '--porcelain', '-z', '--untracked-files=all']);
-  return r.stdout === '';
+  return r.stdout === '' && (await caseOnlyRenames(repo)).length === 0;
+}
+
+/**
+ * Case-only renames that git misses where it compares names without case
+ * (`core.ignorecase`, the default on macOS and Windows): a tracked path whose
+ * name on disk differs only in case shows up, when names are compared
+ * exactly, as an untracked file.
+ * @param {string} repo
+ * @returns {Promise<{from: string, to: string}[]>}
+ */
+export async function caseOnlyRenames(repo) {
+  const folds = await git(repo, ['config', '--bool', 'core.ignorecase'], { allowFail: true });
+  if (folds.stdout.trim() !== 'true') return [];
+  const others = (await git(repo, ['-c', 'core.ignorecase=false', 'ls-files', '-z', '--others', '--exclude-standard'])).stdout.split('\0').filter(Boolean);
+  if (others.length === 0) return [];
+  const tracked = new Map((await git(repo, ['ls-files', '-z'])).stdout.split('\0').filter(Boolean).map((p) => [p.toLowerCase(), p]));
+  return others.flatMap((to) => {
+    const from = tracked.get(to.toLowerCase());
+    return from !== undefined && from !== to ? [{ from, to }] : [];
+  });
 }
 
 /**
@@ -346,6 +366,12 @@ export function fullDiff(repo, baseSha, tmpDir) {
  */
 export async function checkpointCommit(repo, { message, trailers }) {
   await git(repo, ['add', '-A']);
+  // `add -A` keeps the old case of a case-only rename: swap the index entries by hand.
+  const renames = await caseOnlyRenames(repo);
+  if (renames.length) {
+    await git(repo, ['--literal-pathspecs', 'rm', '--cached', '-q', '--', ...renames.map((r) => r.from)]);
+    await git(repo, ['--literal-pathspecs', 'add', '--', ...renames.map((r) => r.to)]);
+  }
   const staged = await git(repo, ['diff', '--cached', '--quiet'], { allowFail: true });
   if (staged.code === 0) return null;
   if (staged.code !== 1) throw new GitError(`git diff --cached --quiet failed: ${staged.stderr.trim()}`, staged.code, staged.stderr);

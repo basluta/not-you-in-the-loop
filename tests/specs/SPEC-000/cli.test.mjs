@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtemp, rm, realpath, readFile, writeFile, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, realpath, readFile, writeFile, mkdir, chmod } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { PassThrough, Writable } from 'node:stream';
 import { tmpdir } from 'node:os';
@@ -319,6 +319,27 @@ test('verify shows the real final commit, the round figures and the last receipt
       assert.match(out.text, /machine work: round 1, 1 iterations, \d+ tokens, \$\d+\.\d\d/);
       assert.match(out.text, /last receipt: scope pass, .*test pass/);
     }
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('Ctrl-C while a verdict is recorded lets it finish and shows no further candidate', async () => {
+  const p = await verifyProject([{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built' }]);
+  try {
+    const hooks = join(p.dir, '.git', 'hooks');
+    await mkdir(hooks, { recursive: true });
+    await writeFile(join(hooks, 'pre-commit'), '#!/bin/sh\ntouch .git/commit-started\nwhile [ ! -f .git/commit-go ]; do sleep 0.05; done\n');
+    await chmod(join(hooks, 'pre-commit'), 0o755);
+    const { io, out, err } = scriptedIo(p.dir, { input: 'pass\n\ny\n' });
+    const session = main(['verify'], io);
+    await waitFor(join(p.dir, '.git', 'commit-started'));
+    process.emit('SIGINT');
+    await writeFile(join(p.dir, '.git', 'commit-go'), '');
+    assert.equal(await session, 1);
+    assert.match(out.text, /recorded: SPEC-001 done/);
+    assert.ok(!out.text.includes('SPEC-002: '), `the next candidate was shown:\n${out.text}`);
+    assert.match(err.text, /interrupted: nothing more was recorded/);
   } finally {
     await p.cleanup();
   }
