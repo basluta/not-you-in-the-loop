@@ -712,7 +712,7 @@ test('a pending verdict under a merge whose first parent is an unrelated root is
     await persistVerifying(store, { preVerifyHead: pre });
     await p.git('switch', '-q', '--orphan', 'unrelated');
     await p.write('other.txt', 'unrelated history\n');
-    await p.git('add', '-A');
+    await p.git('add', 'other.txt');
     await p.git('commit', '-qm', 'chore: unrelated root');
     await p.git('merge', '-q', '--allow-unrelated-histories', '-m', 'merge main', 'main');
     const merged = await headSha(p.dir);
@@ -720,6 +720,7 @@ test('a pending verdict under a merge whose first parent is an unrelated root is
     await p.git('reset', '-q', '--hard', 'unrelated');
     await assert.rejects(reconcileVerifying({ repo: p.dir, store, config: await loadConfig(p.dir), state: await readState(store) }), refusal(/HEAD moved/));
     assert.equal(await headSha(p.dir), merged);
+    assert.notEqual((await readState(store)).verifying, null, 'the refusal keeps the pending verdict');
   } finally {
     await p.cleanup();
   }
