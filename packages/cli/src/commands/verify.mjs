@@ -4,7 +4,7 @@
 import { createInterface } from 'node:readline/promises';
 import {
   repoRootOf, createStore, loadConfig, sharedStartup, userError, loadSpecIndex, loadGoal, validateGraph, git, newSpecState,
-  VerifyRefusal, checkVerifyPreconditions, verificationCandidates, verificationProblem, recordVerdict, findBuiltCommit,
+  VerifyRefusal, checkVerifyPreconditions, verificationCandidates, verificationProblem, recordVerdict, findBuiltCommit, describeUsage,
 } from '@nyitl/core';
 import { report, logTo } from '../options.mjs';
 
@@ -74,7 +74,10 @@ async function describeCandidate({ repo, store, state, spec }) {
   const commit = sp.builtCommit ?? (await findBuiltCommit(repo, spec.id, sp.round));
   const subject = commit ? (await git(repo, ['log', '-1', '--format=%s', commit])).stdout.trim() : '';
   const receipt = await store.latestMachineReceipt(spec.id, sp.round);
-  const usd = (sp.costUsd - sp.roundStart.costUsd).toFixed(2);
+  const iterations = sp.iterations - sp.roundStart.iterations;
+  const usage = describeUsage({
+    iterations, tokens: sp.tokens - sp.roundStart.tokens, costUsd: sp.costUsd - sp.roundStart.costUsd, nullUsage: sp.roundNullUsage, partialUsage: sp.roundPartialUsage,
+  });
   return [
     '',
     `${spec.id}: ${spec.parsed.frontmatter.title}`,
@@ -82,7 +85,7 @@ async function describeCandidate({ repo, store, state, spec }) {
     spec.parsed.humanVerification?.text ?? '(no human verification section)',
     '',
     `final commit: ${commit ? `${commit.slice(0, 12)} ${subject}` : 'not found'}`,
-    `machine work: round ${sp.round}, ${sp.iterations - sp.roundStart.iterations} iterations, ${sp.tokens - sp.roundStart.tokens} tokens, $${usd}`,
+    `machine work: round ${sp.round}, ${iterations} iterations, ${usage.tokens}, ${usage.cost}`,
     `last receipt: ${receipt ? receipt.gates.map((g) => `${g.name} ${g.status}`).join(', ') : 'none'}`,
     '',
     '',

@@ -144,6 +144,28 @@ test('status --json lists specs awaiting verification', async () => {
   }
 });
 
+test('status and verify show unknown and partial usage, never a made-up $0.00', async () => {
+  const p = await verifyProject([{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'draft' }]);
+  try {
+    const store = createStore(p.dir);
+    const s = /** @type {State} */ (await store.readState());
+    Object.assign(s.specs['SPEC-001'], { iterations: 2, roundNullUsage: { tokens: 2, costUsd: 2 }, nullUsage: { tokens: 2, costUsd: 2 } });
+    Object.assign(s.specs['SPEC-002'], { iterations: 2, tokens: 100, costUsd: 0.5, nullUsage: { tokens: 1, costUsd: 0 }, partialUsage: { tokens: 0, costUsd: 1 } });
+    s.totals = { iterations: 4, tokens: 100, costUsd: 0.5 };
+    await store.writeState(s);
+    const status = scriptedIo(p.dir);
+    assert.equal(await main(['status'], status.io), 0, status.err.text);
+    assert.match(status.out.text, /SPEC-001 .*unknown tokens +cost unknown/);
+    assert.match(status.out.text, /SPEC-002 .*100 \(partial\) tokens +\$0\.50 \(partial\)/);
+    assert.match(status.out.text, /totals: 4 iterations, 100 \(partial\) tokens, \$0\.50 \(partial\)/);
+    const verify = scriptedIo(p.dir, { input: 'skip\n' });
+    assert.equal(await main(['verify'], verify.io), 0, verify.err.text);
+    assert.match(verify.out.text, /machine work: round 1, 2 iterations, unknown tokens, cost unknown/);
+  } finally {
+    await p.cleanup();
+  }
+});
+
 test('status without a goal, outside a repository and with a corrupt state', async () => {
   const dir = await plainDir();
   const p = await makeProject({ specs: [specText()], scenario: { iterations: [[]] } });
@@ -279,7 +301,8 @@ test('scripted verify session: pass with confirmation, empty fail note re-asked,
 });
 
 test('verify shows the real final commit, the round figures and the last receipt', async () => {
-  const p = await makeProject({ specs: [specText({ allow: ['src/**'], verifyTest: OK })], scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  const usage = { usage: { inputTokens: 1200, outputTokens: 300, costUsd: 0.42 } };
+  const p = await makeProject({ specs: [specText({ allow: ['src/**'], verifyTest: OK })], scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }, usage]] } });
   try {
     assert.equal((await runGoal({ cwd: p.dir, log: () => {} })).exitCode, 4);
     const store = createStore(p.dir);

@@ -43,9 +43,9 @@ export function wrapText(text, width = 80) {
 const trailerLines = (trailers) => Object.entries(trailers).map(([k, v]) => `${k}: ${v}`);
 
 /**
- * `unknown` when every iteration of the round reported null, `<sum> (partial)`
+ * `unknown` when every iteration counted reported null, `<sum> (partial)`
  * when some did or knew the figure only in part, `<sum>` otherwise.
- * @param {number} sum
+ * @param {number|string} sum
  * @param {number} nulls
  * @param {number} partials
  * @param {number} iterations
@@ -59,6 +59,19 @@ function usageValue(sum, nulls, partials, iterations) {
 const roundUsd = (usd) => Number(usd.toFixed(4));
 
 /**
+ * Tokens and cost as the CLI shows them, by the trailers' rule: unknown when
+ * every iteration left the figure unknown, `<sum> (partial)` when some did.
+ * @param {{iterations: number, tokens: number, costUsd: number, nullUsage?: {tokens: number, costUsd: number},
+ *   partialUsage?: {tokens: number, costUsd: number}}} usage
+ * @returns {{tokens: string, cost: string}}
+ */
+export function describeUsage({ iterations, tokens, costUsd, nullUsage = { tokens: 0, costUsd: 0 }, partialUsage = { tokens: 0, costUsd: 0 } }) {
+  const t = usageValue(tokens, nullUsage.tokens, partialUsage.tokens, iterations);
+  const c = usageValue(costUsd.toFixed(2), nullUsage.costUsd, partialUsage.costUsd, iterations);
+  return { tokens: `${t} tokens`, cost: c === 'unknown' ? 'cost unknown' : `$${c}` };
+}
+
+/**
  * @param {{frontmatter: SpecFrontmatter, configTrailers: Record<string, string>, round: number, iterations: number,
  *   tokens: number, costUsd: number, nullUsage: {tokens: number, costUsd: number}, partialUsage?: {tokens: number, costUsd: number}}} args
  *   `nullUsage` counts the iterations that left a figure unknown, `partialUsage` those that knew only part of it.
@@ -68,9 +81,12 @@ export function buildClosureMessage({ frontmatter, configTrailers, round, iterat
   const { type, scope } = frontmatter.commit;
   const title = frontmatter.title.charAt(0).toLowerCase() + frontmatter.title.slice(1);
   const header = truncateHeader(`${type}${scope ? `(${scope})` : ''}: ${title}`);
+  // The config trailers are defaults: a spec trailer of the same key (git compares keys without case) replaces one.
+  const specKeys = new Set(Object.keys(frontmatter.commit.trailers).map((k) => k.toLowerCase()));
+  const defaults = Object.fromEntries(Object.entries(configTrailers).filter(([k]) => !specKeys.has(k.toLowerCase())));
   const trailers = [
     ...trailerLines(frontmatter.commit.trailers),
-    ...trailerLines(configTrailers),
+    ...trailerLines(defaults),
     `Nyitl-Spec: ${frontmatter.id}`,
     `Nyitl-Round: ${round}`,
     `Nyitl-Iterations: ${iterations}`,

@@ -137,8 +137,9 @@ export async function reconcileStartup(repo, state, index, goal) {
 
 /**
  * Adds an iteration's usage to the spec and goal totals; unknown figures
- * bump the round's null counters instead, and partly known ones (a builder or
- * a gate left the figure unknown) add their known part and bump the partial ones.
+ * bump the null counters instead, and partly known ones (a builder or a gate
+ * left the figure unknown) add their known part and bump the partial ones.
+ * Each counter exists for the round and for the whole spec.
  * @param {State} state
  * @param {string} specId
  * @param {{tokens: number|null, costUsd: number|null, partial?: {tokens: boolean, costUsd: boolean}}} usage
@@ -147,16 +148,17 @@ export function applyUsage(state, specId, usage) {
   const s = state.specs[specId];
   s.iterations += 1;
   state.totals.iterations += 1;
-  const partial = (s.roundPartialUsage ??= { tokens: 0, costUsd: 0 });
-  if (usage.tokens !== null && usage.partial?.tokens) partial.tokens += 1;
-  if (usage.costUsd !== null && usage.partial?.costUsd) partial.costUsd += 1;
-  if (usage.tokens === null) s.roundNullUsage.tokens += 1;
-  else {
+  const partials = [(s.roundPartialUsage ??= { tokens: 0, costUsd: 0 }), (s.partialUsage ??= { tokens: 0, costUsd: 0 })];
+  const nulls = [s.roundNullUsage, (s.nullUsage ??= { tokens: 0, costUsd: 0 })];
+  for (const field of /** @type {const} */ (['tokens', 'costUsd'])) {
+    if (usage[field] === null) for (const n of nulls) n[field] += 1;
+    else if (usage.partial?.[field]) for (const p of partials) p[field] += 1;
+  }
+  if (usage.tokens !== null) {
     s.tokens += usage.tokens;
     state.totals.tokens += usage.tokens;
   }
-  if (usage.costUsd === null) s.roundNullUsage.costUsd += 1;
-  else {
+  if (usage.costUsd !== null) {
     s.costUsd += usage.costUsd;
     state.totals.costUsd += usage.costUsd;
   }

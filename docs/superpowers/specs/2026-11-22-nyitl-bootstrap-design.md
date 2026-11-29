@@ -558,6 +558,7 @@ When no spec is runnable, the runner stops, says why, and sets the goal state:
     status, round, roundStart, baseSha,
     iterations, tokens, costUsd,     // cumulative across rounds
     roundNullUsage,                  // { tokens, costUsd }: iterations of this round with unknown usage
+    nullUsage, partialUsage,         // { tokens, costUsd }: iterations of every round with unknown or partly known usage
     stallCount, lastFailureSignature,
     reopenFeedback,                  // Array<{ spec, round, note }>
     builtCommit                      // the final commit of the latest closure; cleared on reopen
@@ -566,7 +567,7 @@ When no spec is runnable, the runner stops, says why, and sets the goal state:
 }
 ```
 
-A spec entry starts with `round: 1`, `roundStart: { iterations: 0, tokens: 0, costUsd: 0 }`, `roundNullUsage: { tokens: 0, costUsd: 0 }`, `reopenFeedback: []` and `builtCommit: null`. A usage trailer reads `unknown` when every iteration of the round reported it as unknown, and `<sum> (partial)` when some did.
+A spec entry starts with `round: 1`, `roundStart: { iterations: 0, tokens: 0, costUsd: 0 }`, `roundNullUsage: { tokens: 0, costUsd: 0 }`, `reopenFeedback: []` and `builtCommit: null`. A usage trailer reads `unknown` when every iteration of the round reported it as unknown, and `<sum> (partial)` when some did. `nyitl verify` shows the round's figures and `nyitl status` the cumulative ones by the same rule, from the round and the cumulative counters.
 
 `watcherPid` is reserved for SPEC-002.
 

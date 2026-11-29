@@ -41,6 +41,17 @@ test('closure trailers come in the fixed order with round-only usage', () => {
   assert.ok(m.endsWith('\n'));
 });
 
+test('a spec trailer overrides the config default of the same key, whatever its case', () => {
+  const m = buildClosureMessage({
+    frontmatter: fm({ commit: { type: 'feat', trailers: { 'Changelog-IT': 'from the spec' } } }),
+    configTrailers: { 'changelog-it': 'the default', Team: 'core' },
+    ...usage,
+  });
+  const lines = m.split('\n');
+  assert.deepEqual(lines.filter((l) => /^changelog-it:/i.test(l)), ['Changelog-IT: from the spec']);
+  assert.ok(lines.includes('Team: core'));
+});
+
 test('usage trailers read unknown, partial or exact', () => {
   const base = { frontmatter: fm(), configTrailers: {}, round: 1, iterations: 2 };
   const unknown = buildClosureMessage({ ...base, tokens: 0, costUsd: 0, nullUsage: { tokens: 2, costUsd: 2 } });

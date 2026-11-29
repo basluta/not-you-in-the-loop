@@ -165,6 +165,7 @@ tests/repro/.gitkeep
     - `{status: SpecStatus, round, roundStart: {iterations, tokens, costUsd}, baseSha: string|null}`;
     - `{iterations, tokens, costUsd}`, cumulative across rounds; null usage counts as 0 in the sums;
     - `roundNullUsage: {tokens: number, costUsd: number}`: how many iterations of the current round reported `null` for that field;
+    - `nullUsage?` and `partialUsage?`, the same counts (unknown, and known only in part) over every round, never reset;
     - `{stallCount, lastFailureSignature: string|null, reopenFeedback: ReopenEntry[], builtCommit: string|null}`.
   - `Snapshot` `{spec, iteration, preIterHead, branch, inProgress: string[], fingerprints: Record<string, Record<string,string>>, stateCopy: string|null}`. This exact object is what `active-iteration.json` stores.
   - `RunOptions` `{goalPath, targetSpec: string|null, adapter: string|null, maxIterations: number|null, maxUsd: number|null}`.

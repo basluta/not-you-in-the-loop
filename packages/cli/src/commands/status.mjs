@@ -1,13 +1,13 @@
 // `nyitl status [--json]`: the state, what awaits the human and what is blocked.
-import { goalStatus } from '@nyitl/core';
+import { goalStatus, describeUsage } from '@nyitl/core';
 
 /** @typedef {Awaited<ReturnType<typeof goalStatus>>} GoalStatusView */
 
 /**
- * @param {number} usd
- * @returns {string}
+ * @param {{tokens: number, costUsd: number}[]} counts
+ * @returns {{tokens: number, costUsd: number}}
  */
-const dollars = (usd) => `$${usd.toFixed(2)}`;
+const sum = (counts) => counts.reduce((a, c) => ({ tokens: a.tokens + c.tokens, costUsd: a.costUsd + c.costUsd }), { tokens: 0, costUsd: 0 });
 
 /**
  * @param {GoalStatusView} view
@@ -21,9 +21,14 @@ function describe({ state, awaiting, blocked }) {
     lines.push(`goal ${state.goalId} on ${state.branch}: ${state.status}${state.breakerReason ? ` (${state.breakerReason})` : ''}`);
     if (state.currentSpec) lines.push(`current spec: ${state.currentSpec}`);
     for (const [id, s] of Object.entries(state.specs)) {
-      lines.push(`  ${id}  ${s.status}  round ${s.round}  ${s.iterations} iterations  ${s.tokens} tokens  ${dollars(s.costUsd)}`);
+      const usage = describeUsage(s);
+      lines.push(`  ${id}  ${s.status}  round ${s.round}  ${s.iterations} iterations  ${usage.tokens}  ${usage.cost}`);
     }
-    lines.push(`totals: ${state.totals.iterations} iterations, ${state.totals.tokens} tokens, ${dollars(state.totals.costUsd)}`);
+    const specs = Object.values(state.specs);
+    const totals = describeUsage({
+      ...state.totals, nullUsage: sum(specs.map((s) => s.nullUsage ?? { tokens: 0, costUsd: 0 })), partialUsage: sum(specs.map((s) => s.partialUsage ?? { tokens: 0, costUsd: 0 })),
+    });
+    lines.push(`totals: ${state.totals.iterations} iterations, ${totals.tokens}, ${totals.cost}`);
   }
   if (awaiting.length) lines.push(`awaiting verification: ${awaiting.join(', ')} (run nyitl verify)`);
   for (const b of blocked) lines.push(`blocked: ${b}`);

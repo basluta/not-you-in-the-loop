@@ -441,6 +441,16 @@ test('applyUsage adds known figures and counts unknown ones', () => {
   assert.deepEqual(s.totals, { iterations: 3, tokens: 150, costUsd: 0.75 });
 });
 
+test('applyUsage also counts unknown and partial figures for the whole spec, past a new round', () => {
+  const s = newState({ goalId: 'G', branch: 'b', runOptions: RUN_OPTIONS });
+  s.specs['SPEC-001'] = newSpecState();
+  applyUsage(s, 'SPEC-001', { tokens: null, costUsd: null });
+  s.specs['SPEC-001'].roundNullUsage = { tokens: 0, costUsd: 0 };
+  applyUsage(s, 'SPEC-001', { tokens: 10, costUsd: 0.1, partial: { tokens: true, costUsd: false } });
+  assert.deepEqual(s.specs['SPEC-001'].nullUsage, { tokens: 1, costUsd: 1 });
+  assert.deepEqual(s.specs['SPEC-001'].partialUsage, { tokens: 1, costUsd: 0 });
+});
+
 test('sharedStartup reconciles a pending verdict, re-reads state and releases the lock on error', async () => {
   const p = await project();
   try {

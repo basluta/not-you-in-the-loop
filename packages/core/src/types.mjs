@@ -139,6 +139,8 @@
  * @property {number} costUsd Cumulative across rounds; null usage counts as 0.
  * @property {{tokens: number, costUsd: number}} roundNullUsage Iterations of the current round that reported `null` for the field.
  * @property {{tokens: number, costUsd: number}} [roundPartialUsage] Iterations of the current round that knew the field only in part (a builder or gate left it unknown); absent means none.
+ * @property {{tokens: number, costUsd: number}} [nullUsage] Like roundNullUsage, over every round of the spec; absent means none.
+ * @property {{tokens: number, costUsd: number}} [partialUsage] Like roundPartialUsage, over every round of the spec; absent means none.
  * @property {number} stallCount
  * @property {string|null} lastFailureSignature
  * @property {ReopenEntry[]} reopenFeedback
