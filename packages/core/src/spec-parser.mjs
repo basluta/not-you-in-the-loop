@@ -29,7 +29,7 @@ export class SpecParseError extends Error {
 const STATUSES = ['draft', 'ready', 'built', 'done'];
 const KINDS = ['task', 'master'];
 const COMMIT_TYPES = ['feat', 'fix', 'refactor', 'docs', 'style', 'test', 'chore', 'perf', 'build', 'ci'];
-const STATUS_LINE = /^(status[ \t]*:[ \t]+)(['"]?)([a-z]+)\2([ \t]*(?:#.*)?)$/;
+const STATUS_LINE = /^(status[ \t]*:[ \t]+)(['"]?)([a-z]+)\2([ \t]+#.*|[ \t]*)$/;
 
 /**
  * Splits a spec into its frontmatter source and body, both with `\n` line endings.
@@ -83,7 +83,7 @@ function checkFrontmatter(raw, err) {
   const id = raw.id;
   if (typeof id !== 'string' || !/^SPEC-\d{3}$/.test(id)) err('id', `id must look like SPEC-001, got ${JSON.stringify(id)}`);
   if (typeof raw.title !== 'string' || raw.title.trim() === '') err('title', 'title must be a non-empty string');
-  else if (/[\r\n]/.test(raw.title)) err('title', 'title must fit on one line: it ends up in the commit header');
+  else if (/[\u0000-\u001f\u007f]/.test(raw.title)) err('title', 'title must be one line of printable text: it ends up in the commit header');
   const kind = raw.kind ?? 'task';
   if (!KINDS.includes(kind)) err('kind', `kind must be one of ${KINDS.join(', ')}, got ${JSON.stringify(kind)}`);
   const status = raw.status ?? undefined;
@@ -107,7 +107,7 @@ function checkFrontmatter(raw, err) {
     commit.type = type;
     if (commitRaw.scope !== undefined && commitRaw.scope !== null) {
       if (typeof commitRaw.scope !== 'string' || commitRaw.scope.trim() === '') err('commit.scope', 'commit.scope must be a non-empty string');
-      else if (/[\r\n()]/.test(commitRaw.scope)) err('commit.scope', 'commit.scope must fit inside type(scope): one line, no parentheses');
+      else if (/[\u0000-\u001f\u007f()]/.test(commitRaw.scope)) err('commit.scope', 'commit.scope must fit inside type(scope): printable text, no parentheses');
       else commit.scope = commitRaw.scope;
     }
     const trailers = commitRaw.trailers ?? {};
@@ -324,6 +324,13 @@ export function parseSpec(text, opts = {}) {
   if (!isObject(raw)) throw new SpecParseError(`${where}the frontmatter must be a YAML mapping`, null);
 
   const frontmatter = checkFrontmatter(raw, err);
+  // Whatever YAML accepts here, rewriteStatusLine must find it again later.
+  if (frontmatter.status !== undefined && STATUSES.includes(frontmatter.status)) {
+    const lines = yaml.split('\n').map((l) => STATUS_LINE.exec(l)).filter((m) => m !== null);
+    if (lines.length !== 1 || lines[0][3] !== frontmatter.status) {
+      err('status', 'status must sit on a line of its own, `status: <value>`, so nyitl can update it');
+    }
+  }
   const specNumber = typeof frontmatter.id === 'string' ? (/^SPEC-(\d{3})$/.exec(frontmatter.id)?.[1] ?? null) : null;
   const requirements = parseRequirements(body, specNumber, err);
 

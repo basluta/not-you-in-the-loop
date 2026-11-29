@@ -199,22 +199,31 @@ test('more frontmatter fields are validated and defaulted', () => {
 test('a wrong-typed scope gives one error, not two', () => {
   assert.throws(() => parseSpec(specText({ allow: 'src/**' })), (/** @type {any} */ e) =>
     e instanceof SpecParseError && e.errors.filter((/** @type {string} */ m) => m.includes('scope.allow')).length === 1);
-  assert.throws(() => parseSpec(specText({ allow: /** @type {any} */ ([123]) })), (/** @type {any} */ e) =>
-    e instanceof SpecParseError && e.errors.filter((/** @type {string} */ m) => m.includes('scope.allow')).length === 1);
+  for (const allow of [[123], [''], ['{a,b}']]) {
+    assert.throws(() => parseSpec(specText({ allow: /** @type {any} */ (allow) })), (/** @type {any} */ e) =>
+      e instanceof SpecParseError && e.errors.filter((/** @type {string} */ m) => m.includes('scope.allow')).length === 1, JSON.stringify(allow));
+  }
 });
 
 test('title and commit.scope must fit on one commit header line', () => {
-  assert.throws(() => parseSpec(specText({ title: 'one\ntwo' })), fieldError('title'));
-  assert.throws(() => parseSpec(specText({ title: 'one\rtwo' })), fieldError('title'));
-  for (const scope of ['a\nb', 'a)b', 'a(b']) {
+  for (const title of ['one\ntwo', 'one\rtwo', 'one\u0000two']) assert.throws(() => parseSpec(specText({ title })), fieldError('title'), JSON.stringify(title));
+  for (const scope of ['a\nb', 'a\rb', 'a\u0000b', 'a)b', 'a(b']) {
     assert.throws(() => parseSpec(specText({ commit: { type: 'feat', scope } })), fieldError('commit.scope'), JSON.stringify(scope));
   }
 });
 
-test('rewriteStatusLine finds every status line the YAML parser accepts', () => {
-  const spaced = specText().replace('status: ready', 'status : ready');
-  assert.equal(parseSpec(spaced).frontmatter.status, 'ready');
-  assert.equal(rewriteStatusLine(spaced, 'ready', 'built'), spaced.replace('status : ready', 'status : built'));
+test('parseSpec accepts only status lines rewriteStatusLine can rewrite', () => {
+  for (const line of ['status : ready', 'status\t:\tready', 'status: ready # a note']) {
+    const text = specText().replace('status: ready', line);
+    assert.equal(parseSpec(text).frontmatter.status, 'ready', JSON.stringify(line));
+    assert.equal(rewriteStatusLine(text, 'ready', 'built'), text.replace(line, line.replace('ready', 'built')), JSON.stringify(line));
+  }
+  for (const line of ['"status": ready', "'status': ready", 'status:\n  ready']) {
+    assert.throws(() => parseSpec(specText().replace('status: ready', line)), fieldError('status'), JSON.stringify(line));
+  }
+  for (const line of ['status:ready', 'status: ready#note', 'status: "ready"#note']) {
+    assert.throws(() => rewriteStatusLine(specText().replace('status: ready', line), 'ready', 'built'), fieldError('status'), JSON.stringify(line));
+  }
 });
 
 test('structural errors have no field and name the file', () => {

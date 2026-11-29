@@ -177,6 +177,7 @@
  * @property {string} by
  * @property {string[]} reopened
  * @property {string} preVerifyHead
+ * @property {string[]} [files] the repo-relative spec files the verdict rewrites; absent in older state
  */
 
 /**

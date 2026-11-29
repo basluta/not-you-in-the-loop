@@ -169,7 +169,7 @@ tests/repro/.gitkeep
   - `Snapshot` `{spec, iteration, preIterHead, branch, inProgress: string[], fingerprints: Record<string, Record<string,string>>, stateCopy: string|null}`. This exact object is what `active-iteration.json` stores.
   - `RunOptions` `{goalPath, targetSpec: string|null, adapter: string|null, maxIterations: number|null, maxUsd: number|null}`.
   - `GoalStatus` `'idle'|'running'|'paused'|'breaker'|'awaiting-verification'|'done'|'failed'`; `BreakerReason` `'max_iterations'|'max_tokens'|'max_usd'|'stall'|'tamper'`.
-  - `Verifying` `{spec, round, verdict: 'pass'|'fail', note, by, reopened: string[], preVerifyHead}`.
+  - `Verifying` `{spec, round, verdict: 'pass'|'fail', note, by, reopened: string[], preVerifyHead, files?: string[]}`.
   - `State`:
     - `{version: 1, goalId, branch, mode: 'autonomous'|'manual', status: GoalStatus}`;
     - `{breakerReason: BreakerReason|null, currentSpec: string|null, runOptions: RunOptions}`;

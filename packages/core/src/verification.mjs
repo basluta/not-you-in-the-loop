@@ -204,7 +204,7 @@ export async function recordVerdict({ repo, store, config, state, index, goal, s
   const message = buildVerdictMessage({ frontmatter: spec.parsed.frontmatter, configTrailers: config.commit.trailers, specId, round, verdict, note, by, reopened });
 
   // 1. The entry comes first: every later step is replayed or rolled back from it.
-  state.verifying = { spec: specId, round, verdict, note, by, reopened, preVerifyHead };
+  state.verifying = { spec: specId, round, verdict, note, by, reopened, preVerifyHead, files: touched.map((sp) => sp.path) };
   await store.writeState(state);
 
   await mkdir(store.paths.tmp, { recursive: true });
@@ -247,7 +247,8 @@ export async function recordVerdict({ repo, store, config, state, index, goal, s
  * files may be half-written, so the rollback never parses them. Nothing is
  * reset unless the state is exactly one of the two the crash can leave:
  * - on another branch: refused, so that branch is never touched;
- * - HEAD at `preVerifyHead` (before the commit): the specs folder is restored
+ * - HEAD at `preVerifyHead` (before the commit): the spec files the verdict
+ *   rewrites (`files`; the whole specs folder for an older entry) are restored
  *   from it, staged and on disk, and nothing else, so the human's other work,
  *   tracked or untracked, survives;
  * - the verdict commit right after `preVerifyHead` on HEAD's first-parent
@@ -265,7 +266,7 @@ export async function reconcileVerifying({ repo, store, config, state }) {
   }
   const head = await headSha(repo);
   if (head === v.preVerifyHead) {
-    await git(repo, ['restore', '--source', v.preVerifyHead, '--staged', '--worktree', '--', config.paths.specs]);
+    await git(repo, ['restore', '--source', v.preVerifyHead, '--staged', '--worktree', '--', ...(v.files?.length ? v.files : [config.paths.specs])]);
     state.verifying = null;
     await store.writeState(state);
     return 'rolledBack';

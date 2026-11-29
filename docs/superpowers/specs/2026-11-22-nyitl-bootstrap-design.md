@@ -436,7 +436,7 @@ Specs still waiting on a dependency are listed as waiting. With no `built` spec 
 It then asks for `pass`, `fail` or `skip`. `fail` requires a non-empty note; `pass` accepts an optional one. Before anything is recorded, the verdict is shown back and needs a `y` to confirm.
 
 **Recording a verdict** on spec `S`, verified in round `r`:
-1. Persist `verifying: { spec: S, round: r, verdict, note, by, reopened, preVerifyHead }` in `state.json` before any git mutation. `reopened` lists the goal specs in `built` that depend on `S`, directly or transitively; it is empty on `pass`.
+1. Persist `verifying: { spec: S, round: r, verdict, note, by, reopened, preVerifyHead, files }` in `state.json` before any git mutation. `reopened` lists the goal specs in `built` that depend on `S`, directly or transitively; it is empty on `pass`. `files` lists the spec files the verdict rewrites: `S` and the reopened specs.
 2. Rewrite **only** `status:` lines:
    - `pass`: `S` goes from `built` to `done`;
    - `fail`: `S` and every spec in `reopened` go from `built` to `ready`. Their code stays; they run again on the next `nyitl run` and come back for verification.
@@ -481,9 +481,9 @@ Per-spec budgets apply to the current round, measured from `roundStart`; goal bu
 
 | Situation | Action |
 |---|---|
-| On another branch | Refuse, so that branch is never touched |
-| `HEAD` at `preVerifyHead` (the crash came before the commit) | Restore the specs folder from `preVerifyHead`, staged and on disk, and nothing else, so the human's other work, tracked or untracked, survives; then clear `verifying` |
-| The first-parent child of `preVerifyHead` on `HEAD`'s line, even under later commits, carries this entry's `Nyitl-Spec`, `Nyitl-Round` and `Nyitl-Verification` | Replay steps 4–6 from the persisted `verifying` entry. Both steps are idempotent: the receipt name is fixed and the state write is a single transition |
+| Not on the recorded branch (another branch or a detached `HEAD`) | Refuse, so nothing else is ever touched |
+| `HEAD` at `preVerifyHead` (the crash came before the commit) | Restore the entry's `files` from `preVerifyHead`, staged and on disk, and nothing else, so the human's other work, tracked or untracked, survives; then clear `verifying` |
+| The first-parent child of `preVerifyHead` on `HEAD`'s line, even under later commits, carries this entry's `Nyitl-Spec`, `Nyitl-Round` and `Nyitl-Verification` | Replay steps 4–6 from the persisted `verifying` entry, with that child as the verdict commit (not `HEAD`). Both steps are idempotent: the receipt name is fixed and the state write is a single transition |
 | Anything else | Refuse, naming `preVerifyHead`: a reset would destroy commits made after the crash, so the human inspects the history and resets the branch if the pending verdict should go |
 
 **Goal status afterwards**, by the same rule as in 5.8:
@@ -553,7 +553,7 @@ When no spec is runnable, the runner stops, says why, and sets the goal state:
   status: "idle" | "running" | "paused" | "breaker" | "awaiting-verification" | "done" | "failed",
   breakerReason, currentSpec, runOptions,
   closing,                          // { spec, preCloseHead, iteration } while a spec closure is in progress
-  verifying,                        // { spec, round, verdict, note, by, reopened, preVerifyHead } while a verdict is being recorded
+  verifying,                        // { spec, round, verdict, note, by, reopened, preVerifyHead, files } while a verdict is being recorded
   specs: { [id]: {
     status, round, roundStart, baseSha,
     iterations, tokens, costUsd,     // cumulative across rounds

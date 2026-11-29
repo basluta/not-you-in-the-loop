@@ -725,3 +725,34 @@ test('a pending verdict under a merge whose first parent is an unrelated root is
     await p.cleanup();
   }
 });
+
+test('a pending verdict names the spec files it rewrites', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'] }]);
+  try {
+    await writeHook(p, 'pre-commit', '#!/bin/sh\ncp .nyitl/state.json .git/state-during-commit.json\n');
+    await recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'fail', note: 'the page is blank', by: BY });
+    const during = JSON.parse(await readFile(join(p.dir, '.git', 'state-during-commit.json'), 'utf8'));
+    assert.deepEqual(during.verifying.files, ['specs/SPEC-001.md', 'specs/SPEC-002.md']);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test("crash before the commit restores only the spec files the verdict rewrote, keeping the human's other spec edits", async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built' }]);
+  try {
+    const head = /** @type {string} */ (await headSha(p.dir));
+    await persistVerifying(store, { preVerifyHead: head, files: ['specs/SPEC-001.md'] });
+    await p.write('specs/SPEC-001.md', (await p.read('specs/SPEC-001.md')).replace('status: built', 'status: ready'));
+    await p.git('add', '-A');
+    const edited = `${await p.read('specs/SPEC-002.md')}\nA note the human added after the crash.\n`;
+    await p.write('specs/SPEC-002.md', edited);
+    await p.git('add', 'specs/SPEC-002.md');
+    assert.equal(await reconcileVerifying({ repo: p.dir, store, config: await loadConfig(p.dir), state: await readState(store) }), 'rolledBack');
+    assert.equal(await statusOf(p, 'SPEC-001'), 'built');
+    assert.equal(await p.read('specs/SPEC-002.md'), edited);
+    assert.equal(await p.git('diff', '--cached', '--name-only'), 'specs/SPEC-002.md');
+  } finally {
+    await p.cleanup();
+  }
+});
