@@ -190,6 +190,25 @@ test('pre-commit failing on the spec alone is fatal', async () => {
   }
 });
 
+test('the spec-only check keeps the spec fix the human made during a pause', async () => {
+  const c = await closable({ specOptions: { extraBody: 'LINT-ERROR' } });
+  try {
+    // The human fixes the spec during a pause: a manual checkpoint above the squash base.
+    await c.p.write('specs/SPEC-001.md', (await c.p.read('specs/SPEC-001.md')).replace('LINT-ERROR', 'Fixed.'));
+    await c.p.git('add', 'specs/SPEC-001.md');
+    await c.p.git('commit', '-q', '-m', 'chore(nyitl): manual changes during pause SPEC-001', '-m', 'Nyitl-Spec: SPEC-001\nNyitl-Checkpoint: manual');
+    await hook(c.p, 'pre-commit', [
+      'if git diff --cached --name-only | grep -q src/two.txt; then echo "lint: src/two.txt"; exit 1; fi',
+      'if grep -q LINT-ERROR specs/SPEC-001.md; then echo "lint: the spec"; exit 1; fi',
+    ].join('\n'));
+    const r = await c.close();
+    assert.equal(r.outcome, 'retry', r.output);
+    assert.match(r.output, /lint: src\/two\.txt/);
+  } finally {
+    await c.p.cleanup();
+  }
+});
+
 test('a whole-tree pre-commit hook failing on the agent code is a retry, not fatal', async () => {
   const c = await closable();
   try {

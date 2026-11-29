@@ -220,10 +220,10 @@ export async function closeSpec({ repo, store, config, state, spec, iteration, r
     const pre = await cleanPreCommit(repo);
     if (!pre.ok) {
       // Deterministic check, on the squash base without the agent's work:
-      // does pre-commit reject the status line alone?
+      // does pre-commit reject the spec alone? The spec as it reads now, with
+      // any fix the human made during a pause (the agent cannot touch specs).
       await rollBack(repo, base);
-      const baseText = await readFile(specFile, 'utf8');
-      await writeFileAtomic(specFile, rewriteStatusLine(baseText, 'ready', 'built'));
+      await writeFileAtomic(specFile, rewriteStatusLine(text, 'ready', 'built'));
       await git(repo, ['add', '--', spec.path]);
       const specOnly = await cleanPreCommit(repo);
       if (!specOnly.ok) return await failWith('fatal', `pre-commit rejects ${spec.path} itself (${specOnly.why}): the agent cannot fix this`, specOnly.output);
