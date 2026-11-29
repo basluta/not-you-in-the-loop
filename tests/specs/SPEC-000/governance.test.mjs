@@ -145,7 +145,8 @@ test('nyitl.config.mjs loads with an auditor on a different family than the buil
   const config = await loadConfig(root);
   assert.ok(config.auditor, 'an auditor is configured');
   assert.notEqual(config.auditor?.adapter, config.builder.adapter, 'maker and checker never share an adapter');
-  assert.ok(config.context.files.includes('AGENTS.md'));
+  // Context files are also on the global deny list: both instruction files stay out of a builder's reach.
+  for (const f of ['AGENTS.md', 'CLAUDE.md']) assert.ok(config.context.files.includes(f), f);
   assert.ok((config.verify.typecheck ?? '').trim() !== '', 'a typecheck runs');
   assert.ok(Array.isArray(config.tamper.watch));
 });

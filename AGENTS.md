@@ -60,6 +60,6 @@ Design document in `docs/superpowers/specs/`, approved by the owner. Then a plan
 ```bash
 npm install
 npm test                        # SPEC-000 suite plus the suites of every `built` or `done` spec
-node --test tests/specs/<SPEC>  # a single spec's suite, including `ready` specs not yet in `npm test`
+node --test 'tests/specs/<SPEC>/**/*.test.mjs'  # a single spec's suite, including `ready` specs not yet in `npm test`
 npm run typecheck    # tsc --noEmit --checkJs --strict
 ```
