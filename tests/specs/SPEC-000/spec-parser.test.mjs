@@ -27,8 +27,8 @@ test('classifies EARS forms using only text before SHALL', () => {
 });
 
 test('EARS keywords and SHALL are matched without case', () => {
-  const reqs = ['when a run starts, the system shall take the lock.', 'While paused, the system Shall keep the work.', 'if it crashes, then the system shall run Scope.', 'where a DB is set, the system shall check it.'];
-  assert.deepEqual(parseSpec(specText({ requirements: reqs })).requirements.map((r) => r.kind), ['event', 'state', 'unwanted', 'optional']);
+  const reqs = ['when a run starts, the system shall take the lock.', 'While paused, the system Shall keep the work.', 'if it crashes, then the system shall run Scope.', 'where a DB is set, the system shall check it.', 'the system shall warn if usage is null.'];
+  assert.deepEqual(parseSpec(specText({ requirements: reqs })).requirements.map((r) => r.kind), ['event', 'state', 'unwanted', 'optional', 'ubiquitous']);
 });
 
 test('the human verification heading is matched without case, also when counting duplicates', () => {
@@ -49,6 +49,12 @@ test('the section ends at the next heading; body and master specs keep their own
     const master = parseSpec(specText({ id: 'SPEC-000', kind: 'master', status: null, allow: [], objective }));
     assert.equal(master.humanVerification?.objective, objective === 'TODO' ? 'TODO(human)' : objective, 'a master spec may carry one, unchecked');
   }
+  const noObjective = parseSpec(specText({ id: 'SPEC-000', kind: 'master', status: null, allow: [], objective: null, extraBody: '## Human verification\n\nLater.' }));
+  assert.equal(noObjective.humanVerification, null, 'a master spec parses without an objective, and has none');
+  // A ### subheading stays inside the section, so a TODO(human) under it still counts.
+  const nested = specText({ extraBody: '### Steps\n\n1. I look. TODO(human)' });
+  assert.throws(() => parseSpec(nested), fieldError('humanVerification'));
+  assert.match(parseSpec(specText({ extraBody: '### Steps\n\n1. I look.' })).humanVerification?.text ?? '', /### Steps\n\n1\. I look\.$/);
 });
 
 test('rejects a requirement without SHALL, a wrong prefix and duplicates', () => {

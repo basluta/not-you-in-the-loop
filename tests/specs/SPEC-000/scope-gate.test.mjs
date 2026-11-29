@@ -128,17 +128,19 @@ test('global deny applies even with allow **', async () => {
 
 test('global deny names the constitution and goal wherever they live, and the harness folders', async () => {
   const { scopeViolations } = await import('../../../packages/core/src/gates/scope.mjs');
-  const f = await fixture({ allow: ['**'], deny: [], locked: [] });
+  const f = await fixture();
   try {
     const text = specText({ allow: ['**'] });
-    const spec = { id: 'SPEC-001', path: 'specs/SPEC-001.md', text, parsed: parseSpec(text) };
-    const config = resolveConfig({ paths: { constitution: 'docs/constitution.md' } });
-    const changedFiles = /** @type {import('../../../packages/core/src/types.mjs').ChangedFile[]} */ (
-      ['docs/constitution.md', 'goals/GOAL.json', '.nyitl/state.json', '.git/config', 'docs/fine.md'].map((path) => ({ status: 'M', path }))
-    );
+    const spec = { id: 'SPEC-001', path: 'custom-specs/SPEC-001.md', text, parsed: parseSpec(text) };
+    const config = resolveConfig({ paths: { constitution: 'docs/constitution.md', specs: 'custom-specs' } });
+    const changedFiles = /** @type {import('../../../packages/core/src/types.mjs').ChangedFile[]} */ ([
+      'docs/constitution.md', 'goals/GOAL.json', 'custom-specs/SPEC-002.md', '.nyitl/state.json', '.nyitl/receipts/SPEC-001/0001.json',
+      '.git/config', '.git/hooks/pre-commit', 'docs/fine.md', 'specs/not-the-specs.md',
+    ].map((path) => ({ status: 'M', path })));
     const r = await scopeViolations({ repo: f.repo.dir, spec, config, goalPath: 'goals/GOAL.json', changedFiles });
     assert.deepEqual(r.violations.map((v) => `${v.path}:${v.rule}`).sort(), [
-      '.git/config:global-deny', '.nyitl/state.json:global-deny', 'docs/constitution.md:global-deny', 'goals/GOAL.json:global-deny',
+      '.git/config:global-deny', '.git/hooks/pre-commit:global-deny', '.nyitl/receipts/SPEC-001/0001.json:global-deny', '.nyitl/state.json:global-deny',
+      'custom-specs/SPEC-002.md:global-deny', 'docs/constitution.md:global-deny', 'goals/GOAL.json:global-deny',
     ]);
   } finally {
     await f.repo.cleanup();

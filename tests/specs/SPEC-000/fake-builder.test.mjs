@@ -12,6 +12,17 @@ const FAKE = fileURLToPath(new URL('../../helpers/fake-builder.mjs', import.meta
 
 test('fake builder: steps, clamped iteration counter, prompt capture and usage line', async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-fake-')));
+  /** @type {number[]} */
+  const children = [];
+  /** The pid the last run wrote, removed so the next run must write its own. */
+  const takeChild = async () => {
+    const file = join(dir, 'pids/child.pid');
+    const pid = Number((await readFile(file, 'utf8')).trim());
+    await rm(file);
+    assert.ok(Number.isInteger(pid) && pid > 0, 'the pid file holds a pid');
+    children.push(pid);
+    return pid;
+  };
   try {
     const scenario = join(dir, 'scenario.json');
     await writeFile(scenario, JSON.stringify({
@@ -30,15 +41,23 @@ test('fake builder: steps, clamped iteration counter, prompt capture and usage l
     const second = await run();
     assert.equal(second.exitCode, 2);
     assert.equal(await readFile(join(dir, 'src/c.txt'), 'utf8'), 'one');
-    const child = Number(await readFile(join(dir, 'pids/child.pid'), 'utf8'));
-    assert.ok(Number.isInteger(child) && child > 0, 'the pid file holds a pid');
-    assert.equal(isPidAlive(child), false, 'the child shares the group, so runProcess ends it with the builder');
+    assert.equal(isPidAlive(await takeChild()), false, 'the child shares the group, so runProcess ends it with the builder');
     assert.equal(existsSync(join(dir, 'never.txt')), false);
     const third = await run();
     assert.equal(third.exitCode, 2, 'later iterations repeat the last one');
     assert.equal(await readFile(`${scenario}.count`, 'utf8'), '3');
-    assert.equal(isPidAlive(Number(await readFile(join(dir, 'pids/child.pid'), 'utf8'))), false, 'no child outlives the third run either');
+    const again = await takeChild();
+    assert.notEqual(again, children[0]);
+    assert.equal(isPidAlive(again), false, 'no child outlives the third run either');
   } finally {
+    // A failed assertion must not leave a child behind.
+    for (const pid of children) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // already gone
+      }
+    }
     await rm(dir, { recursive: true, force: true });
   }
 });
