@@ -129,8 +129,9 @@ test('builder crash still runs Scope and checkpoints the work', async () => {
   }
 });
 
-test('builder timeout is a builder gate failure; Scope still runs and the work is checkpointed', async () => {
-  const p = await project({ budget: { iteration_timeout_ms: 500 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }, { sleepMs: 5000 }]] } });
+// The timeout leaves the fake builder time to start and write before it fires.
+test('builder timeout is a builder gate failure and the work is checkpointed', async () => {
+  const p = await project({ budget: { iteration_timeout_ms: 1500 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }, { sleepMs: 10000 }]] } });
   try {
     const spy = spyAuditor();
     const { result } = await iterate(p, { deps: { auditorGate: spy.gate } });
@@ -147,13 +148,19 @@ test('builder timeout is a builder gate failure; Scope still runs and the work i
   } finally {
     await p.cleanup();
   }
-  const q = await project({ budget: { iteration_timeout_ms: 500 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }, { write: 'docs/out.txt', content: 'x' }, { sleepMs: 5000 }]] } });
+});
+
+test('Scope runs after a builder timeout too', async () => {
+  const q = await project({ budget: { iteration_timeout_ms: 1500 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }, { write: 'docs/out.txt', content: 'x' }, { sleepMs: 10000 }]] } });
   try {
     const { result } = await iterate(q);
+    assert.equal(result.verdict, 'fail');
     assert.equal(result.receipt.builder.timedOut, true);
-    assert.equal(result.receipt.gates.find((g) => g.name === 'scope')?.status, 'fail', 'Scope runs after a timeout too');
+    assert.equal(result.receipt.gates.find((g) => g.name === 'scope')?.status, 'fail');
+    for (const name of ['builder', 'test', 'auditor']) assert.equal(result.receipt.gates.find((g) => g.name === name)?.status, 'skip', name);
     assert.equal(await q.exists('docs/out.txt'), false, 'the out-of-scope file is restored');
     assert.equal(await q.git('show', 'HEAD:src/value.txt'), 'ok');
+    assert.equal(await q.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [scope]');
   } finally {
     await q.cleanup();
   }
@@ -526,7 +533,10 @@ test('a passing custom gate that edits a file out of scope fails the iteration b
     assert.equal(result.receipt.gates.find((g) => g.name === 'format')?.status, 'pass');
     assert.equal(result.receipt.gates.find((g) => g.name === 'verify-side-effects')?.status, 'fail');
     assert.equal(spy.calls.length, 0, 'the auditor never sees a tree the gates changed');
-    assert.equal(await p.read('README.md').catch(() => null), null, 'README.md is restored');
+    assert.equal(result.receipt.gates.find((g) => g.name === 'auditor')?.status, 'skip');
+    assert.equal(await p.exists('README.md'), false, 'README.md is removed');
+    assert.equal(await p.git('show', 'HEAD:src/value.txt'), 'ok', 'the builder work is checkpointed');
+    assert.equal(await p.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [verify-side-effects]');
   } finally {
     await p.cleanup();
   }
