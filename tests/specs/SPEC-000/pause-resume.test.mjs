@@ -128,6 +128,31 @@ test('in-flight pause aborts the builder, restores out-of-scope work, checkpoint
   }
 });
 
+test('control.json written during an iteration is not tamper and is consumed by the pause', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'half' }, { sleepMs: 10000 }]] } });
+  /** @type {NodeJS.Timeout|undefined} */
+  let timer;
+  try {
+    const pause = createPauseController();
+    timer = setInterval(() => {
+      if (existsSync(join(p.dir, 'src/value.txt')) && !pause.requested) {
+        writeFileSync(store(p).paths.control, JSON.stringify({ command: 'pause', at: 'test' }));
+        pause.request();
+      }
+    }, 50);
+    const r = await runGoal({ cwd: p.dir, pause, log: () => {} });
+    assert.equal(r.exitCode, 3, r.message);
+    const receipt = JSON.parse(await readFile(join(store(p).paths.receipts('SPEC-001'), '0001.json'), 'utf8'));
+    assert.equal(receipt.verdict, 'paused');
+    assert.deepEqual(receipt.violations, []);
+    assert.equal(receipt.gates.find((/** @type {any} */ g) => g.name === 'scope')?.status, 'pass');
+    assert.equal(existsSync(store(p).paths.control), false);
+  } finally {
+    clearInterval(timer);
+    await p.cleanup();
+  }
+});
+
 test('a second request during a critical section is deferred', async () => {
   const pause = createPauseController();
   let aborts = 0;

@@ -382,6 +382,8 @@ test('iteration counters come only from this spec, inside its current range', as
     // An earlier round's checkpoint at the base, and another spec's checkpoint inside the range.
     await p.write('src/round-one.txt', 'x\n');
     const base = /** @type {string} */ (await checkpointCommit(p.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 9 fail [test]', trailers: { 'Nyitl-Spec': 'SPEC-001', 'Nyitl-Iteration': '9', 'Nyitl-Checkpoint': 'agent' } }));
+    await p.write('src/round-two.txt', 'x\n');
+    await checkpointCommit(p.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 4 fail [test]', trailers: { 'Nyitl-Spec': 'SPEC-001', 'Nyitl-Iteration': '4', 'Nyitl-Checkpoint': 'agent' } });
     await p.write('src/other.txt', 'x\n');
     await checkpointCommit(p.dir, { message: 'chore(nyitl): checkpoint SPEC-002 iter 8 fail [test]', trailers: { 'Nyitl-Spec': 'SPEC-002', 'Nyitl-Iteration': '8', 'Nyitl-Checkpoint': 'agent' } });
     await writeState(p, {
@@ -391,8 +393,8 @@ test('iteration counters come only from this spec, inside its current range', as
     });
     const r = await run(p);
     assert.equal(r.exitCode, 4, r.message);
-    assert.equal((await createStore(p.dir).readState())?.specs['SPEC-001'].iterations, 3);
-    assert.ok(existsSync(join(createStore(p.dir).paths.receipts('SPEC-001'), '0003.json')), 'the next iteration is 3, not 9 or 10');
+    assert.equal((await createStore(p.dir).readState())?.specs['SPEC-001'].iterations, 5);
+    assert.ok(existsSync(join(createStore(p.dir).paths.receipts('SPEC-001'), '0005.json')), 'the next iteration is 5: after iter 4, not after 8 or 9');
   } finally {
     await p.cleanup();
   }

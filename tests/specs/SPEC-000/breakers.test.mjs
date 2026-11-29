@@ -211,6 +211,7 @@ test('max_tokens counts cache tokens per spec, and gate usage toward the goal', 
     const s = await state(q);
     assert.equal(s.breakerReason, 'max_tokens');
     assert.equal(s.totals.tokens, 110, 'the auditor tokens count');
+    assert.deepEqual([s.specs['SPEC-001'].status, s.specs['SPEC-001'].tokens], ['built', 110], 'the passing spec still closes, with the gate tokens');
     assert.equal(s.specs['SPEC-002'].iterations, 0, 'the next spec never started');
   } finally {
     await q.cleanup();
@@ -234,21 +235,29 @@ test('budget precedence at run time: CLI over spec over config, GOAL.json over c
       await p.cleanup();
     }
   }
-  const q = await makeProject({
-    specs: [
-      specText({ id: 'SPEC-001', allow: ['src/one/**'], verifyTest: 'test -f src/one/done' }),
-      specText({ id: 'SPEC-002', allow: ['src/two/**'], verifyTest: 'test -f src/two/done', dependsOn: ['SPEC-001'] }),
-    ],
-    goal: { id: 'GOAL-test', budget: { max_usd: 5 }, specs: ['SPEC-001', 'SPEC-002'] },
-    config: { goalBudget: { max_usd: 100 } },
-    scenario: { iterations: [[{ write: 'src/one/done', content: '1' }, { usage: { costUsd: 6 } }], [{ write: 'src/two/done', content: '2' }]] },
-  });
-  try {
-    const r = await run(q);
-    assert.equal(r.exitCode, 2, r.message);
-    assert.equal((await state(q)).breakerReason, 'max_usd', 'the goal file beats the config default');
-  } finally {
-    await q.cleanup();
+  // SPEC-001 spends $6; each case says whether the goal cap stops SPEC-002.
+  for (const [label, goalBudget, configBudget, maxUsd, expected] of /** @type {const} */ ([
+    ['the goal file lowers the config default', { max_usd: 5 }, { max_usd: 100 }, null, 2],
+    ['the config default alone counts', undefined, { max_usd: 5 }, null, 2],
+    ['the goal file raises the config default', { max_usd: 10 }, { max_usd: 5 }, null, 4],
+    ['--max-usd raises the goal file', { max_usd: 5 }, {}, 10, 4],
+  ])) {
+    const q = await makeProject({
+      specs: [
+        specText({ id: 'SPEC-001', allow: ['src/one/**'], verifyTest: 'test -f src/one/done' }),
+        specText({ id: 'SPEC-002', allow: ['src/two/**'], verifyTest: 'test -f src/two/done', dependsOn: ['SPEC-001'] }),
+      ],
+      goal: { id: 'GOAL-test', ...(goalBudget ? { budget: goalBudget } : {}), specs: ['SPEC-001', 'SPEC-002'] },
+      config: { goalBudget: configBudget },
+      scenario: { iterations: [[{ write: 'src/one/done', content: '1' }, { usage: { costUsd: 6 } }], [{ write: 'src/two/done', content: '2' }]] },
+    });
+    try {
+      const r = await runGoal({ cwd: q.dir, maxUsd, log: () => {} });
+      assert.equal(r.exitCode, expected, `${label}: ${r.message}`);
+      if (expected === 2) assert.equal((await state(q)).breakerReason, 'max_usd', label);
+    } finally {
+      await q.cleanup();
+    }
   }
 });
 
