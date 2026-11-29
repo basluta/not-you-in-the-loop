@@ -118,12 +118,15 @@ test('pre-close checkpoint carries the checkpoint trailers and closing is persis
   try {
     const probe = join(c.p.dir, '.nyitl', 'tmp', 'probe');
     await mkdir(join(c.p.dir, '.nyitl', 'tmp'), { recursive: true });
-    await hook(c.p, 'pre-commit', `cp .nyitl/state.json "${probe}.state"; test -e .nyitl/active-iteration.json && touch "${probe}.ai"; exit 0`);
+    await hook(c.p, 'pre-commit', `cp .nyitl/state.json "${probe}.state"; cp .nyitl/receipts/SPEC-001/0002.json "${probe}.receipt"; test -e .nyitl/active-iteration.json && touch "${probe}.ai"; exit 0`);
     const r = await c.close();
     assert.equal(r.outcome, 'built');
     const seen = JSON.parse(await readFile(`${probe}.state`, 'utf8'));
     const preClose = await c.p.git('rev-parse', 'refs/nyitl/checkpoints/SPEC-001/iter-2');
     assert.deepEqual(seen.closing, { spec: 'SPEC-001', preCloseHead: preClose, iteration: 2 });
+    // The passing receipt is written before the commit, so a crash after it still finds it.
+    const early = JSON.parse(await readFile(`${probe}.receipt`, 'utf8'));
+    assert.deepEqual([early.verdict, early.checkpoint], ['pass', preClose]);
     assert.equal(await c.p.git('log', '-1', '--format=%s', preClose), 'chore(nyitl): checkpoint SPEC-001 iter 2 pre-close');
     assert.deepEqual(await commitTrailers(c.p.dir, preClose), { 'Nyitl-Spec': ['SPEC-001'], 'Nyitl-Iteration': ['2'], 'Nyitl-Checkpoint': ['agent'] });
     assert.equal(existsSync(`${probe}.ai`), false, 'active-iteration.json is gone once closing is persisted');
@@ -327,8 +330,14 @@ test('reconcileClosing finishes after a crash past git commit and rolls back bef
     // Steps 1-4 by hand, then a "crash" right after git commit.
     const preCloseHead = /** @type {string} */ (await checkpointCommit(c.p.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 2 pre-close', trailers: { 'Nyitl-Spec': 'SPEC-001', 'Nyitl-Iteration': '2', 'Nyitl-Checkpoint': 'agent' } }));
     c.state.closing = { spec: 'SPEC-001', preCloseHead, iteration: 2 };
+    c.state.specs['SPEC-001'].reopenFeedback = [{ spec: 'SPEC-001', round: 1, note: 'broken' }];
     await c.store.writeState(c.state);
     await c.store.writeReceipt({ ...passingReceipt('2'), checkpoint: preCloseHead });
+    /** @type {string[]} */
+    const built = [];
+    c.config.hooks.onSpecBuilt = (/** @type {any} */ ctx) => {
+      built.push(ctx.spec);
+    };
     await c.p.git('reset', '-q', '--soft', c.base);
     await c.p.write('specs/SPEC-001.md', (await c.p.read('specs/SPEC-001.md')).replace('status: ready', 'status: built'));
     await c.p.git('add', '-A');
@@ -341,7 +350,10 @@ test('reconcileClosing finishes after a crash past git commit and rolls back bef
     assert.equal(after?.currentSpec, null);
     assert.equal(after?.specs['SPEC-001'].status, 'built');
     assert.equal(after?.specs['SPEC-001'].builtCommit, final);
+    assert.deepEqual(after?.specs['SPEC-001'].reopenFeedback, []);
+    assert.deepEqual(built, ['SPEC-001'], 'onSpecBuilt runs on the finished closure');
     assert.equal(JSON.parse(await readFile(join(c.store.paths.receipts('SPEC-001'), '0002.json'), 'utf8')).checkpoint, final);
+    assert.equal(JSON.parse(await readFile(c.store.paths.lastReceipt, 'utf8')).checkpoint, final);
   } finally {
     await c.p.cleanup();
   }
@@ -350,6 +362,7 @@ test('reconcileClosing finishes after a crash past git commit and rolls back bef
     const preCloseHead = /** @type {string} */ (await checkpointCommit(d.p.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 2 pre-close', trailers: { 'Nyitl-Spec': 'SPEC-001', 'Nyitl-Iteration': '2', 'Nyitl-Checkpoint': 'agent' } }));
     d.state.closing = { spec: 'SPEC-001', preCloseHead, iteration: 2 };
     await d.store.writeState(d.state);
+    await d.store.writeReceipt({ ...passingReceipt('2'), checkpoint: preCloseHead });
     await d.p.git('reset', '-q', '--soft', d.base);
     await d.p.write('specs/SPEC-001.md', (await d.p.read('specs/SPEC-001.md')).replace('status: ready', 'status: built'));
     await d.p.write('src/leftover.txt', 'half-done\n');
@@ -359,9 +372,31 @@ test('reconcileClosing finishes after a crash past git commit and rolls back bef
     assert.equal(await isClean(d.p.dir), true);
     assert.match(await d.p.read('specs/SPEC-001.md'), /^status: ready$/m);
     assert.equal((await d.store.readState())?.closing, null);
+    assert.equal((await d.store.readState())?.specs['SPEC-001'].status, 'ready');
     assert.equal(await d.store.readActiveIteration(), null);
+    // The iteration did pass; only its closure was cut short, and the same spec goes on.
+    const kept = JSON.parse(await readFile(join(d.store.paths.receipts('SPEC-001'), '0002.json'), 'utf8'));
+    assert.deepEqual([kept.verdict, kept.checkpoint], ['pass', preCloseHead]);
   } finally {
     await d.p.cleanup();
+  }
+});
+
+test('a clean tree closes without a pre-close checkpoint', async () => {
+  const c = await closable();
+  try {
+    const agent = /** @type {string} */ (await checkpointCommit(c.p.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 2 pass', trailers: { 'Nyitl-Spec': 'SPEC-001', 'Nyitl-Iteration': '2', 'Nyitl-Checkpoint': 'agent' } }));
+    assert.equal(await isClean(c.p.dir), true);
+    const r = await c.close();
+    assert.equal(r.outcome, 'built');
+    assert.equal(await c.p.git('rev-parse', 'refs/nyitl/checkpoints/SPEC-001/iter-2'), agent, 'the ref points at the existing checkpoint');
+    assert.equal(r.receipt.checkpoint, await headSha(c.p.dir));
+    assert.equal(await c.p.git('rev-parse', 'HEAD~1'), c.base, 'one squashed commit on the base');
+    assert.doesNotMatch(await c.p.git('log', '--all', '--format=%s'), /pre-close/, 'no empty pre-close commit');
+    assert.deepEqual((await c.p.git('show', '--name-only', '--format=', 'HEAD')).split('\n').sort(), ['specs/SPEC-001.md', 'src/one.txt', 'src/two.txt']);
+    assert.equal((await c.store.readState())?.specs['SPEC-001'].status, 'built');
+  } finally {
+    await c.p.cleanup();
   }
 });
 
