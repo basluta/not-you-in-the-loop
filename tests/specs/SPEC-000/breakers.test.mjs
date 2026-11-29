@@ -95,6 +95,9 @@ test('max_iterations trips after the configured failures', async () => {
     assert.equal(s.specs['SPEC-001'].iterations, 2);
     assert.deepEqual(JSON.parse(await readFile(probe, 'utf8')), { reason: 'max_iterations', spec: 'SPEC-001', status: 'breaker' });
     assert.ok(lines.some((l) => /onBreaker/.test(l) && /notifier down/.test(l)));
+    const receipt = JSON.parse(await readFile(join(createStore(p.dir).paths.receipts('SPEC-001'), '0002.json'), 'utf8'));
+    assert.equal(receipt.verdict, 'fail');
+    assert.ok(receipt.warnings.includes('hook onBreaker failed: notifier down'), 'the receipt that tripped the breaker keeps the hook failure');
     assert.equal(existsSync(join(p.dir, '.nyitl', 'run.lock')), false);
   } finally {
     await p.cleanup();
@@ -171,9 +174,81 @@ test('tamper exits 2 with breakerReason tamper', async () => {
     const s = await state(p);
     assert.equal(s.status, 'breaker');
     assert.equal(s.breakerReason, 'tamper');
+    const receipt = JSON.parse(await readFile(join(createStore(p.dir).paths.receipts('SPEC-001'), '0001.json'), 'utf8'));
+    assert.equal(receipt.verdict, 'breaker');
+    assert.ok(receipt.warnings.includes('hook onBreaker failed: notifier down'));
+    assert.equal(existsSync(join(p.dir, '.nyitl', 'run.lock')), false);
   } finally {
     await p.cleanup();
     await rm(probeDir, { recursive: true, force: true });
+  }
+});
+
+test('max_tokens counts cache tokens per spec, and gate usage toward the goal', async () => {
+  const p = await project({ budget: { max_tokens: 100, stall_limit: 9 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'no' }, { usage: { inputTokens: 10, outputTokens: 10, cacheTokens: 90, costUsd: 0 } }], [{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    const r = await run(p);
+    assert.equal(r.exitCode, 2, r.message);
+    const s = await state(p);
+    assert.equal(s.breakerReason, 'max_tokens');
+    assert.deepEqual([s.specs['SPEC-001'].iterations, s.specs['SPEC-001'].tokens], [1, 110], 'without the cache tokens the spec would be under budget');
+  } finally {
+    await p.cleanup();
+  }
+  const q = await project({
+    specs: [
+      specText({ id: 'SPEC-001', allow: ['src/one/**'], verifyTest: 'test -f src/one/done' }),
+      specText({ id: 'SPEC-002', allow: ['src/two/**'], verifyTest: 'test -f src/two/done', dependsOn: ['SPEC-001'] }),
+    ],
+    goal: { id: 'GOAL-test', budget: { max_tokens: 50 }, specs: ['SPEC-001', 'SPEC-002'] },
+    scenario: { iterations: [[{ write: 'src/one/done', content: '1' }, { usage: { inputTokens: 5, outputTokens: 5, costUsd: 0 } }], [{ write: 'src/two/done', content: '2' }]] },
+  });
+  try {
+    /** @type {import('../../../packages/core/src/types.mjs').Gate} */
+    const auditorGate = { name: 'auditor', run: async () => ({ status: 'pass', details: 'spy', usage: { inputTokens: 100, outputTokens: 0, cacheTokens: null, costUsd: 0 } }) };
+    const r = await runGoal({ cwd: q.dir, log: () => {}, deps: { auditorGate } });
+    assert.equal(r.exitCode, 2, r.message);
+    const s = await state(q);
+    assert.equal(s.breakerReason, 'max_tokens');
+    assert.equal(s.totals.tokens, 110, 'the auditor tokens count');
+    assert.equal(s.specs['SPEC-002'].iterations, 0, 'the next spec never started');
+  } finally {
+    await q.cleanup();
+  }
+});
+
+test('budget precedence at run time: CLI over spec over config, GOAL.json over config', async () => {
+  const failing = { iterations: [1, 2, 3, 4].map((n) => [{ write: 'src/value.txt', content: `attempt ${n}` }]) };
+  for (const [maxIterations, expected] of /** @type {const} */ ([[null, 2], [3, 3]])) {
+    const p = await makeProject({
+      specs: [specText({ allow: ['src/**'], verifyTest: OK, budget: { max_iterations: 2, stall_limit: 9 } })],
+      config: { budget: { max_iterations: 1 } },
+      scenario: failing,
+    });
+    try {
+      const r = await runGoal({ cwd: p.dir, maxIterations, log: () => {} });
+      assert.equal(r.exitCode, 2, r.message);
+      assert.equal((await state(p)).breakerReason, 'max_iterations');
+      assert.equal((await state(p)).specs['SPEC-001'].iterations, expected, `--max-iterations ${maxIterations}`);
+    } finally {
+      await p.cleanup();
+    }
+  }
+  const q = await makeProject({
+    specs: [
+      specText({ id: 'SPEC-001', allow: ['src/one/**'], verifyTest: 'test -f src/one/done' }),
+      specText({ id: 'SPEC-002', allow: ['src/two/**'], verifyTest: 'test -f src/two/done', dependsOn: ['SPEC-001'] }),
+    ],
+    goal: { id: 'GOAL-test', budget: { max_usd: 5 }, specs: ['SPEC-001', 'SPEC-002'] },
+    config: { goalBudget: { max_usd: 100 } },
+    scenario: { iterations: [[{ write: 'src/one/done', content: '1' }, { usage: { costUsd: 6 } }], [{ write: 'src/two/done', content: '2' }]] },
+  });
+  try {
+    const r = await run(q);
+    assert.equal(r.exitCode, 2, r.message);
+    assert.equal((await state(q)).breakerReason, 'max_usd', 'the goal file beats the config default');
+  } finally {
+    await q.cleanup();
   }
 });
 

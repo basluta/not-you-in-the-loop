@@ -376,6 +376,47 @@ test('startup never moves counters backwards and reconciles non-active specs fro
   }
 });
 
+test('iteration counters come only from this spec, inside its current range', async () => {
+  const p = await project();
+  try {
+    // An earlier round's checkpoint at the base, and another spec's checkpoint inside the range.
+    await p.write('src/round-one.txt', 'x\n');
+    const base = /** @type {string} */ (await checkpointCommit(p.dir, { message: 'chore(nyitl): checkpoint SPEC-001 iter 9 fail [test]', trailers: { 'Nyitl-Spec': 'SPEC-001', 'Nyitl-Iteration': '9', 'Nyitl-Checkpoint': 'agent' } }));
+    await p.write('src/other.txt', 'x\n');
+    await checkpointCommit(p.dir, { message: 'chore(nyitl): checkpoint SPEC-002 iter 8 fail [test]', trailers: { 'Nyitl-Spec': 'SPEC-002', 'Nyitl-Iteration': '8', 'Nyitl-Checkpoint': 'agent' } });
+    await writeState(p, {
+      status: 'idle',
+      currentSpec: 'SPEC-001',
+      specs: { 'SPEC-001': { ...newSpecState(), baseSha: base, iterations: 2 } },
+    });
+    const r = await run(p);
+    assert.equal(r.exitCode, 4, r.message);
+    assert.equal((await createStore(p.dir).readState())?.specs['SPEC-001'].iterations, 3);
+    assert.ok(existsSync(join(createStore(p.dir).paths.receipts('SPEC-001'), '0003.json')), 'the next iteration is 3, not 9 or 10');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a goal with nothing runnable ends idle with exit 0 and says why', async () => {
+  for (const specs of [
+    [specText({ id: 'SPEC-001', status: 'draft', allow: ['src/**'] })],
+    [specText({ id: 'SPEC-001', status: 'draft', allow: ['src/a/**'] }), specText({ id: 'SPEC-002', allow: ['src/b/**'], dependsOn: ['SPEC-001'] })],
+  ]) {
+    const p = await project({ specs });
+    try {
+      const r = await run(p);
+      assert.equal(r.exitCode, 0, r.message);
+      assert.match(r.message, /SPEC-001 is draft/);
+      const s = await createStore(p.dir).readState();
+      assert.equal(s?.status, 'idle');
+      assert.ok(Object.values(s?.specs ?? {}).every((sp) => sp.iterations === 0), 'nothing ran');
+    } finally {
+      await p.cleanup();
+    }
+  }
+});
+
 test('a stale currentSpec is not run, and --spec cannot jump over an in-progress spec', async () => {
   const p = await project({
     specs: [
