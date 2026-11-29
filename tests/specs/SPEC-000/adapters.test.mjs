@@ -146,6 +146,18 @@ test('a JSON envelope larger than 64 KiB still yields usage and resultText', asy
     assert.deepEqual(r.usage, { inputTokens: 11, outputTokens: 3, cacheTokens: 2, costUsd: null });
     assert.equal(r.resultText, 'final words');
   });
+  const agyScript = `process.stdin.resume(); process.stdin.on('end', () => {
+    for (let i = 0; i < 400; i++) console.log(JSON.stringify({ event: 'message', text: 'm'.repeat(512) }));
+    console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: ${JSON.stringify(big)} + 'END', usage: { input_tokens: 5, output_tokens: 6, cache_read_tokens: 7 } } }));
+  });`;
+  await withFakeBinary('agy', agyScript, async (cwd) => {
+    const r = await getAdapter('agy', { model: 'm' }).run(input(cwd, 'go'));
+    assert.equal(r.exitCode, 0);
+    assert.deepEqual(r.usage, { inputTokens: 5, outputTokens: 6, cacheTokens: 7, costUsd: null });
+    assert.equal(r.resultText, `${big}END`);
+    assert.ok(r.stdoutTail.length <= 65536);
+    assert.deepEqual(await readdir(join(cwd, '.nyitl', 'tmp')), []);
+  });
 });
 
 test('agy receives the prompt as one stream-json line and reports the result event', async () => {
@@ -206,9 +218,24 @@ test('argv builders accept omitted options; bypassPermissions must be a real boo
   assert.throws(() => getAdapter('command', { argv: [''] }), ConfigError);
 });
 
-test('usage ignores negative numbers and odd usage lines are kept as output', () => {
+test('usage ignores negative numbers and odd usage lines are kept as output', async () => {
   assert.deepEqual(parseNyitlUsage('{"nyitlUsage":{"inputTokens":-5,"outputTokens":2,"costUsd":-1}}'), { inputTokens: null, outputTokens: 2, cacheTokens: null, costUsd: null });
   assert.deepEqual(parseClaudeUsage('{"usage":{"input_tokens":-5},"total_cost_usd":-2}'), emptyUsage());
+  await inTempDir(async (cwd) => {
+    /** @param {string} out */
+    const run = (out) => getAdapter('command', { argv: [node, '-e', `process.stdout.write(${JSON.stringify(out)})`] }).run(input(cwd, ''));
+    for (const odd of ['{"nyitlUsage":1}', '{"nyitlUsage":[3]}', '{"nyitlUsage":{"inputTokens":3}', 'nyitlUsage: 3']) {
+      const r = await run(`work\n${odd}\n`);
+      assert.deepEqual(r.usage, emptyUsage(), odd);
+      assert.equal(r.resultText, `work\n${odd}\n`, odd);
+    }
+    const early = await run('{"nyitlUsage":{"inputTokens":3}}\nlater\n');
+    assert.deepEqual(early.usage, emptyUsage(), 'only the last line reports usage');
+    assert.equal(early.resultText, '{"nyitlUsage":{"inputTokens":3}}\nlater\n');
+    const badFields = await run('work\n{"nyitlUsage":{"inputTokens":"lots","outputTokens":4}}\n');
+    assert.deepEqual(badFields.usage, { inputTokens: null, outputTokens: 4, cacheTokens: null, costUsd: null });
+    assert.equal(badFields.resultText, 'work\n', 'a usage line with odd fields is still the usage line');
+  });
 });
 
 test('codex usage comes only from usage fields; the last completed message wins', async () => {
@@ -222,6 +249,7 @@ test('codex usage comes only from usage fields; the last completed message wins'
   ].map((l) => JSON.stringify(l)).join('\n');
   assert.deepEqual(parseCodexUsage(lines), { inputTokens: 20, outputTokens: 4, cacheTokens: 3, costUsd: null });
   const codexScript = `let s=''; process.stdin.on('data', d => s += d).on('end', () => {
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'an earlier message' } }));
     console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'got:' + s + ':' + process.argv.slice(2).join(' ') } }));
     console.log(JSON.stringify({ type: 'item.started', item: { type: 'agent_message', text: '' } }));
   });`;
