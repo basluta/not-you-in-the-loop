@@ -375,7 +375,7 @@ There is no conversation history.
 Run `git hook run --ignore-missing commit-msg -- <file>` on it. If it fails, stop with exit 1 and an actionable message about the spec or config: the agent cannot fix this.
 
 **When every gate passes:**
-1. If the tree is dirty, create a `--no-verify`, unsigned checkpoint `chore(nyitl): checkpoint SPEC-001 iter <n> pre-close`, with the trailers `Nyitl-Spec`, `Nyitl-Iteration` and `Nyitl-Checkpoint: agent`, and update `refs/nyitl/checkpoints/<spec>/iter-<n>`. Record the resulting `preCloseHead`. Before any further git mutation, atomically persist `closing: { spec, preCloseHead }` in `state.json`, then delete `.nyitl/active-iteration.json`: from here on, `closing` drives recovery.
+1. If the tree is dirty, create a `--no-verify`, unsigned checkpoint `chore(nyitl): checkpoint SPEC-001 iter <n> pre-close`, with the trailers `Nyitl-Spec`, `Nyitl-Iteration` and `Nyitl-Checkpoint: agent`, and update `refs/nyitl/checkpoints/<spec>/iter-<n>`. Record the resulting `preCloseHead`. Before any further git mutation, atomically persist `closing: { spec, preCloseHead }` in `state.json`, then delete `.nyitl/active-iteration.json`: from here on, `closing` drives recovery. Then write the passing receipt, with `checkpoint: preCloseHead`, so a crash after the commit still finds it; a crash before the commit leaves it as it is, since the iteration did pass.
 2. `git reset --soft <squashBase>`:
    - `squashBase` is the newest commit in `baseSha..HEAD` **without** a `Nyitl-Checkpoint` trailer, i.e. a commit made by hand, or `baseSha` if there is none;
    - commits made by hand are never rewritten.
@@ -393,7 +393,7 @@ Run `git hook run --ignore-missing commit-msg -- <file>` on it. If it fails, sto
    | `pre-commit` | First a deterministic check: stage **only** the `status: built` line on `<specPath>`, run `pre-commit` again, then reset back. If that alone fails, the problem is the spec file, which the agent cannot fix: exit 1. Otherwise write a receipt with a failed `commit` gate and the hook output; the next iteration fixes it |
    | `commit-msg`, `git commit` or signing | Exit 1 |
 6. After a successful commit, run `git hook run --ignore-missing post-commit`. It is informational: a non-zero exit becomes a warning in the receipt and never rolls back the commit.
-7. Write the receipt. Then, in one atomic `state.json` write: mark the spec `built`, clear `closing`, clear the spec's `reopenFeedback` and clear `currentSpec`. Call `onSpecBuilt`.
+7. Rewrite the receipt with the final commit (a crash recovery whose receipt is missing rebuilds it, with a warning). Then, in one atomic `state.json` write: mark the spec `built`, clear `closing`, clear the spec's `reopenFeedback` and clear `currentSpec`. Call `onSpecBuilt`.
 
 **Crash during closure.** `closing` exists only while the goal status is `running`, and `run` and `verify` refuse that status, so only `resume` reconciles it. It does so **before** frontmatter status is read or crash-recovery Scope runs:
 
