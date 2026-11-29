@@ -199,6 +199,22 @@ test('more frontmatter fields are validated and defaulted', () => {
 test('a wrong-typed scope gives one error, not two', () => {
   assert.throws(() => parseSpec(specText({ allow: 'src/**' })), (/** @type {any} */ e) =>
     e instanceof SpecParseError && e.errors.filter((/** @type {string} */ m) => m.includes('scope.allow')).length === 1);
+  assert.throws(() => parseSpec(specText({ allow: /** @type {any} */ ([123]) })), (/** @type {any} */ e) =>
+    e instanceof SpecParseError && e.errors.filter((/** @type {string} */ m) => m.includes('scope.allow')).length === 1);
+});
+
+test('title and commit.scope must fit on one commit header line', () => {
+  assert.throws(() => parseSpec(specText({ title: 'one\ntwo' })), fieldError('title'));
+  assert.throws(() => parseSpec(specText({ title: 'one\rtwo' })), fieldError('title'));
+  for (const scope of ['a\nb', 'a)b', 'a(b']) {
+    assert.throws(() => parseSpec(specText({ commit: { type: 'feat', scope } })), fieldError('commit.scope'), JSON.stringify(scope));
+  }
+});
+
+test('rewriteStatusLine finds every status line the YAML parser accepts', () => {
+  const spaced = specText().replace('status: ready', 'status : ready');
+  assert.equal(parseSpec(spaced).frontmatter.status, 'ready');
+  assert.equal(rewriteStatusLine(spaced, 'ready', 'built'), spaced.replace('status : ready', 'status : built'));
 });
 
 test('structural errors have no field and name the file', () => {

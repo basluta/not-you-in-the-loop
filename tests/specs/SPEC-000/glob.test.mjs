@@ -120,3 +120,8 @@ test('a POSIX file name with a colon after one letter is a path, a drive letter 
   assert.throws(() => validatePattern('C:/foo'), GlobError);
   assert.throws(() => validatePattern('C:\\foo'), GlobError);
 });
+
+test('a non-string pattern is refused even after the same text was compiled', () => {
+  assert.equal(matchAny(['123'], '123'), true);
+  assert.throws(() => matchAny([/** @type {any} */ (123)], '123'), GlobError);
+});

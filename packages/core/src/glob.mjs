@@ -48,6 +48,8 @@ export function validatePattern(pattern) {
  * @returns {RegExp}
  */
 function compile(pattern, caseInsensitive) {
+  // A non-string must not reach the cache, where its text could hit a valid entry.
+  if (typeof pattern !== 'string') validatePattern(pattern);
   const key = `${caseInsensitive ? 'i' : 's'}:${pattern}`;
   const hit = cache.get(key);
   if (hit) return hit;

@@ -29,7 +29,7 @@ export class SpecParseError extends Error {
 const STATUSES = ['draft', 'ready', 'built', 'done'];
 const KINDS = ['task', 'master'];
 const COMMIT_TYPES = ['feat', 'fix', 'refactor', 'docs', 'style', 'test', 'chore', 'perf', 'build', 'ci'];
-const STATUS_LINE = /^(status:\s*)(['"]?)([a-z]+)\2(\s*(?:#.*)?)$/;
+const STATUS_LINE = /^(status[ \t]*:[ \t]+)(['"]?)([a-z]+)\2([ \t]*(?:#.*)?)$/;
 
 /**
  * Splits a spec into its frontmatter source and body, both with `\n` line endings.
@@ -83,6 +83,7 @@ function checkFrontmatter(raw, err) {
   const id = raw.id;
   if (typeof id !== 'string' || !/^SPEC-\d{3}$/.test(id)) err('id', `id must look like SPEC-001, got ${JSON.stringify(id)}`);
   if (typeof raw.title !== 'string' || raw.title.trim() === '') err('title', 'title must be a non-empty string');
+  else if (/[\r\n]/.test(raw.title)) err('title', 'title must fit on one line: it ends up in the commit header');
   const kind = raw.kind ?? 'task';
   if (!KINDS.includes(kind)) err('kind', `kind must be one of ${KINDS.join(', ')}, got ${JSON.stringify(kind)}`);
   const status = raw.status ?? undefined;
@@ -106,6 +107,7 @@ function checkFrontmatter(raw, err) {
     commit.type = type;
     if (commitRaw.scope !== undefined && commitRaw.scope !== null) {
       if (typeof commitRaw.scope !== 'string' || commitRaw.scope.trim() === '') err('commit.scope', 'commit.scope must be a non-empty string');
+      else if (/[\r\n()]/.test(commitRaw.scope)) err('commit.scope', 'commit.scope must fit inside type(scope): one line, no parentheses');
       else commit.scope = commitRaw.scope;
     }
     const trailers = commitRaw.trailers ?? {};
@@ -125,7 +127,8 @@ function checkFrontmatter(raw, err) {
     deny: stringList(scopeObj.deny, 'scope.deny', true),
     locked: stringList(scopeObj.locked, 'scope.locked', true),
   };
-  const allowWellTyped = isObject(scopeRaw) && (scopeObj.allow === undefined || scopeObj.allow === null || Array.isArray(scopeObj.allow));
+  const allowWellTyped = isObject(scopeRaw) && (scopeObj.allow === undefined || scopeObj.allow === null
+    || (Array.isArray(scopeObj.allow) && scopeObj.allow.every((/** @type {unknown} */ s) => typeof s === 'string')));
   if (kind === 'task' && status !== undefined && status !== 'draft' && allowWellTyped && scope.allow.length === 0) {
     err('scope.allow', 'scope.allow must list at least one path once the spec is not a draft');
   }

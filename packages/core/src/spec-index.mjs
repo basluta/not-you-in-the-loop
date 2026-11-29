@@ -57,7 +57,7 @@ export async function loadSpecIndex(repoRoot, specsDir) {
   const index = new Map();
   for (const path of files) {
     const text = await readFile(join(repoRoot, path), 'utf8');
-    if (!/^\uFEFF?---\r?\n/.test(text)) continue;
+    if (!/^\uFEFF?---[ \t]*\r?\n/.test(text)) continue;
     const parsed = parseSpec(text, { path });
     const id = parsed.frontmatter.id;
     const prev = index.get(id);

@@ -70,6 +70,12 @@ test('indexes specs, skipping personas, skills and plain markdown', async () => 
   });
 });
 
+test('a spec whose opening --- has trailing blanks is indexed, as the parser reads it', async () => {
+  await withFiles({ 'specs/SPEC-001.md': spec('SPEC-001', 'ready').replace(/^---\n/, '--- \t\n') }, async (dir) => {
+    assert.deepEqual([...(await loadSpecIndex(dir, 'specs')).keys()], ['SPEC-001']);
+  });
+});
+
 test('a parse error names the file', async () => {
   await withFiles({ 'specs/SPEC-001.md': spec('SPEC-001', 'finished') }, async (dir) => {
     await assert.rejects(loadSpecIndex(dir, 'specs'), (/** @type {any} */ e) => e instanceof SpecParseError && e.message.includes('specs/SPEC-001.md'));

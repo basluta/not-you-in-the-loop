@@ -481,8 +481,10 @@ Per-spec budgets apply to the current round, measured from `roundStart`; goal bu
 
 | Situation | Action |
 |---|---|
-| `HEAD !== preVerifyHead` and `HEAD` carries `Nyitl-Spec: <spec>` and `Nyitl-Verification` | Replay steps 4–6 from the persisted `verifying` entry. Both steps are idempotent: the receipt name is fixed and the state write is a single transition |
-| Anything else | `git reset --hard <preVerifyHead>` **without** `git clean`, so untracked files the human created after the crash survive, then clear `verifying` |
+| On another branch | Refuse, so that branch is never touched |
+| `HEAD` at `preVerifyHead` (the crash came before the commit) | Restore the specs folder from `preVerifyHead`, staged and on disk, and nothing else, so the human's other work, tracked or untracked, survives; then clear `verifying` |
+| The first-parent child of `preVerifyHead` on `HEAD`'s line, even under later commits, carries this entry's `Nyitl-Spec`, `Nyitl-Round` and `Nyitl-Verification` | Replay steps 4–6 from the persisted `verifying` entry. Both steps are idempotent: the receipt name is fixed and the state write is a single transition |
+| Anything else | Refuse, naming `preVerifyHead`: a reset would destroy commits made after the crash, so the human inspects the history and resets the branch if the pending verdict should go |
 
 **Goal status afterwards**, by the same rule as in 5.8:
 - `done` when every goal spec is `done`;
