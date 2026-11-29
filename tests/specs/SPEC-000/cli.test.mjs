@@ -217,7 +217,10 @@ test('run forwards --spec, --adapter and --goal', async () => {
   const p = await makeProject({
     specs: [specText({ id: 'SPEC-001', allow: ['src/**'], verifyTest: OK }), specText({ id: 'SPEC-002', allow: ['lib/**'] })],
     scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] },
-    files: { 'specs/GOAL-alt.json': `${JSON.stringify({ id: 'GOAL-alt', specs: ['SPEC-002'] })}\n` },
+    files: {
+      'specs/GOAL-alt.json': `${JSON.stringify({ id: 'GOAL-alt', specs: ['SPEC-002'] })}\n`,
+      'specs/GOAL-two.json': `${JSON.stringify({ id: 'GOAL-two', specs: ['SPEC-001', 'SPEC-002'] })}\n`,
+    },
   });
   try {
     const all = scriptedIo(p.dir);
@@ -225,6 +228,7 @@ test('run forwards --spec, --adapter and --goal', async () => {
     assert.match(all.out.text, /^goal GOAL-test \(specs\/GOAL\.json\)$/m);
     assert.match(all.out.text, /SPEC-001 budget/);
     assert.match(all.out.text, /SPEC-002 budget/);
+    assert.match(all.out.text, /^preflight SPEC-001: ok$/m);
     const one = scriptedIo(p.dir);
     assert.equal(await main(['run', '--dry-run', '--spec', 'SPEC-001'], one.io), 0, one.err.text);
     assert.match(one.out.text, /SPEC-001 budget/);
@@ -235,15 +239,21 @@ test('run forwards --spec, --adapter and --goal', async () => {
     const alt = scriptedIo(p.dir);
     assert.equal(await main(['run', '--dry-run', '--goal', 'specs/GOAL-alt.json'], alt.io), 0, alt.err.text);
     assert.match(alt.out.text, /^goal GOAL-alt \(specs\/GOAL-alt\.json\)$/m);
+    assert.match(alt.out.text, /SPEC-002 budget/);
     assert.doesNotMatch(alt.out.text, /SPEC-001 budget/);
     const adapter = scriptedIo(p.dir);
     assert.equal(await main(['run', '--dry-run', '--adapter', 'no-such-adapter'], adapter.io), 1);
     assert.match(adapter.err.text, /no-such-adapter/);
-    assert.equal(existsSync(join(p.dir, '.nyitl', 'state.json')), false, 'a dry run writes no state');
+    const liveAdapter = scriptedIo(p.dir);
+    assert.equal(await main(['run', '--adapter', 'no-such-adapter'], liveAdapter.io), 1);
+    assert.match(liveAdapter.err.text, /no-such-adapter/);
+    assert.equal(existsSync(join(p.dir, '.nyitl')), false, 'a dry run or a refused run writes nothing');
+    assert.equal(await p.git('branch', '--list', 'nyitl/*'), '');
     const run = scriptedIo(p.dir);
-    assert.equal(await main(['run', '--spec', 'SPEC-001', '--adapter', 'command'], run.io), 4, run.err.text);
+    assert.equal(await main(['run', '--goal', 'specs/GOAL-two.json', '--spec', 'SPEC-001', '--adapter', 'command'], run.io), 4, run.err.text);
     const s = /** @type {State} */ (await createStore(p.dir).readState());
-    assert.deepEqual([s.runOptions.targetSpec, s.runOptions.adapter, s.runOptions.goalPath], ['SPEC-001', 'command', 'specs/GOAL.json']);
+    assert.equal(s.goalId, 'GOAL-two');
+    assert.deepEqual([s.runOptions.targetSpec, s.runOptions.adapter, s.runOptions.goalPath], ['SPEC-001', 'command', 'specs/GOAL-two.json']);
     assert.equal(await statusOf(p, 'SPEC-001'), 'built');
     assert.equal(s.specs['SPEC-002'].iterations, 0, 'the spec outside --spec never ran');
     assert.equal(await statusOf(p, 'SPEC-002'), 'ready');
@@ -267,6 +277,11 @@ test('verify without a TTY exits 1 and writes nothing', async () => {
       assert.match(half.stderr, /human verification needs a human at the terminal/);
       assert.equal(existsSync(join(p.dir, '.nyitl')), false);
     }
+    // Both streams faked as terminals pass the gate: the fake reaches the check.
+    const both = spawnSync(process.execPath, ['--import', 'data:text/javascript,process.stdin.isTTY = true; process.stdout.isTTY = true;', BIN, 'verify'], { cwd: p.dir, encoding: 'utf8', input: '' });
+    assert.equal(both.status, 1);
+    assert.doesNotMatch(both.stderr, /human verification needs a human/);
+    assert.match(both.stderr, /nothing to verify: no goal has run here yet/);
   } finally {
     await p.cleanup();
   }
@@ -365,7 +380,8 @@ test('a verify session follows the dependency chain: a pass unlocks, a fail reop
     const { io, out, err } = scriptedIo(failed.dir, { input: 'fail\nit is blank\ny\n' });
     assert.equal(await main(['verify'], io), 0, err.text);
     assert.match(out.text, /recorded: SPEC-001 reopened for the next nyitl run \(commit [0-9a-f]{12}; reopened SPEC-002\)/);
-    assert.ok(!out.text.includes('\nSPEC-002: '), `a reopened dependent is not offered:\n${out.text}`);
+    assert.doesNotMatch(out.text, /^SPEC-002: /m, 'a reopened dependent is not offered');
+    assert.equal(await statusOf(failed, 'SPEC-001'), 'ready');
     assert.equal(await statusOf(failed, 'SPEC-002'), 'ready');
   } finally {
     await failed.cleanup();
@@ -375,7 +391,7 @@ test('a verify session follows the dependency chain: a pass unlocks, a fail reop
     const { io, out, err } = scriptedIo(skipped.dir, { input: 'skip\n' });
     assert.equal(await main(['verify'], io), 0, err.text);
     assert.match(out.text, /waiting: SPEC-002 needs SPEC-001 to be done first/);
-    assert.ok(!out.text.includes('\nSPEC-002: '));
+    assert.doesNotMatch(out.text, /^SPEC-002: /m);
   } finally {
     await skipped.cleanup();
   }
@@ -403,6 +419,9 @@ test('verify with nothing built exits 0 and says so; a rejected verdict commit g
     assert.equal(await headSha(rejected.dir), head);
     assert.equal(await statusOf(rejected, 'SPEC-001'), 'built');
     assert.equal(existsSync(join(rejected.dir, '.nyitl', 'run.lock')), false);
+    const store = createStore(rejected.dir);
+    assert.equal((/** @type {State} */ (await store.readState())).verifying, null);
+    assert.equal(existsSync(join(store.paths.receipts('SPEC-001'), 'verification-1.json')), false);
   } finally {
     await rejected.cleanup();
   }
