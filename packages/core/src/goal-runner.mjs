@@ -363,6 +363,8 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
 
       if (r.verdict === 'breaker') return await tripBreaker('tamper', r.receipt.warnings.join('; '), r.receipt);
       if (r.verdict === 'paused') {
+        // `nyitl pause` wrote control.json before its signal: this pause answers it.
+        await store.deleteControl();
         await setStatus('paused');
         return { exitCode: 3, message: `paused during ${specId} iteration ${iteration}; continue with nyitl resume` };
       }

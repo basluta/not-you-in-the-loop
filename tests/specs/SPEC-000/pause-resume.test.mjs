@@ -104,17 +104,23 @@ test('in-flight pause aborts the builder, restores out-of-scope work, checkpoint
   let timer;
   try {
     const pause = createPauseController();
+    // As `nyitl pause` does it: control.json first, then the signal.
     timer = setInterval(() => {
-      if (existsSync(join(p.dir, 'docs/out.txt'))) pause.request();
+      if (existsSync(join(p.dir, 'docs/out.txt')) && !pause.requested) {
+        writeFileSync(store(p).paths.control, JSON.stringify({ command: 'pause', at: 'test' }));
+        pause.request();
+      }
     }, 50);
     const r = await runGoal({ cwd: p.dir, pause, log: () => {} });
     assert.equal(r.exitCode, 3, r.message);
+    assert.equal(existsSync(store(p).paths.control), false, 'the command is consumed, and was never taken for tamper');
     assert.equal(await p.exists('docs/out.txt'), false);
     assert.equal(await p.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 2 wip [paused]');
     assert.equal(await p.git('show', 'HEAD:src/value.txt'), 'half', 'in-scope work is kept in the wip checkpoint');
     assert.equal(JSON.parse(await readFile(join(store(p).paths.receipts('SPEC-001'), '0002.json'), 'utf8')).verdict, 'paused');
     assert.equal(JSON.parse(await readFile(store(p).paths.lastReceipt, 'utf8')).iteration, 1);
     assert.equal((await readState(p)).status, 'paused');
+    assert.deepEqual([(await readState(p)).specs['SPEC-001'].iterations, (await readState(p)).totals.iterations], [2, 2], 'a paused iteration still counts');
     assert.equal(existsSync(join(p.dir, '.nyitl', 'run.lock')), false);
   } finally {
     clearInterval(timer);
@@ -616,8 +622,21 @@ test('other breakers reset stallCount, re-read budgets and keep the human spec e
   }
 });
 
-test('resuming a stall or tamper breaker resets stallCount', async () => {
-  for (const [reason, o] of /** @type {const} */ ([['stall', {}], ['tamper', { ackTamper: true }]])) {
+test('resume deletes a stale control.json instead of pausing again', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    await stateFor(p, 'paused');
+    await store(p).writeControl('pause');
+    const r = await resume(p);
+    assert.equal(r.exitCode, 4, r.message);
+    assert.equal(existsSync(store(p).paths.control), false);
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('resuming any breaker resets stallCount', async () => {
+  for (const [reason, o] of /** @type {const} */ ([['stall', {}], ['tamper', { ackTamper: true }], ['max_iterations', {}], ['max_usd', {}], ['max_tokens', {}]])) {
     const p = await project({ budget: { stall_limit: 2 }, scenario: { iterations: [[], [{ write: 'src/value.txt', content: 'ok' }]] } });
     try {
       await stateFor(p, 'breaker', { iterations: 1, stallCount: 2 }, { breakerReason: reason });
