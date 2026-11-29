@@ -2,8 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, realpath, readdir, readFile, writeFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { writeFileAtomic, writeJsonAtomic, readJsonOrNull } from '../../../packages/core/src/fs-atomic.mjs';
 import { createStore, newSpecState, newState, LockHeldError, isPidAlive } from '../../../packages/core/src/state-store.mjs';
 
@@ -233,6 +236,68 @@ test('concurrent acquisitions: exactly one wins', async () => {
     const won = results.filter((r) => r.status === 'fulfilled');
     assert.equal(won.length, 1);
     assert.ok(results.filter((r) => r.status === 'rejected').every((r) => /** @type {any} */ (r).reason instanceof LockHeldError));
+  });
+});
+
+const LOCK_CHILD = fileURLToPath(new URL('../../helpers/lock-child.mjs', import.meta.url));
+const LOCK_PAUSE = fileURLToPath(new URL('../../helpers/lock-pause.mjs', import.meta.url));
+
+/**
+ * A separate process taking `<dir>/.nyitl/run.lock`, returned once it has
+ * paused where `on` says (see lock-pause.mjs).
+ * @param {string} dir
+ * @param {'created'|'replacing'|'read-pid'} on
+ * @param {number} [pid] for 'read-pid'
+ */
+async function pausedTaker(dir, on, pid) {
+  const ctl = await mkdtemp(join(dir, 'ctl-'));
+  const env = { ...process.env, NYITL_LOCK_PAUSE: JSON.stringify({ lock: join(dir, '.nyitl', 'run.lock'), ctl, on, pid }) };
+  const child = spawn(process.execPath, ['--import', LOCK_PAUSE, LOCK_CHILD, dir], { env, stdio: ['ignore', 'pipe', 'inherit'] });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  let exited = false;
+  const exit = new Promise((resolve) => child.on('exit', () => resolve((exited = true))));
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(join(ctl, 'paused'))) {
+    if (exited) throw new Error(`the ${on} taker exited before pausing: ${out}`);
+    if (Date.now() > deadline) throw new Error(`the ${on} taker never paused`);
+    await sleep(10);
+  }
+  return {
+    pid: /** @type {number} */ (child.pid),
+    /** @returns {Promise<{won: boolean}>} */
+    async go() {
+      await writeFile(join(ctl, 'go'), '');
+      await exit;
+      return JSON.parse(out);
+    },
+    async kill() {
+      child.kill('SIGKILL');
+      await exit;
+    },
+  };
+}
+
+test('a lock still being created is held, not corrupt', async () => {
+  await inTempDir(async (dir) => {
+    const holder = await pausedTaker(dir, 'created');
+    const seen = await createStore(dir).acquireLock().then(async (l) => { await l.release(); return 'won'; }, (e) => e);
+    assert.deepEqual(await holder.go(), { won: true, staleTakeover: false });
+    assert.ok(seen instanceof LockHeldError && seen.pid === holder.pid, `the second taker got ${seen}`);
+  });
+});
+
+test('a takeover never removes the sentinel of a live taker, even past a crashed one', async () => {
+  await inTempDir(async (dir) => {
+    await mkdir(join(dir, '.nyitl'), { recursive: true });
+    await writeFile(join(dir, '.nyitl', 'run.lock'), JSON.stringify({ pid: 2147483646, startedAt: 'dead' }));
+    const crashed = await pausedTaker(dir, 'replacing');
+    await crashed.kill();
+    const late = await pausedTaker(dir, 'read-pid', crashed.pid);
+    const inside = await pausedTaker(dir, 'replacing');
+    const results = [await late.go(), await inside.go()];
+    assert.equal(results.filter((r) => r.won).length, 1, JSON.stringify(results));
+    assert.equal(results[1].won, true, 'the taker inside the takeover wins');
   });
 });
 
