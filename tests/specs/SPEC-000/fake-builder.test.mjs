@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runProcess } from '../../../packages/core/src/process.mjs';
+import { isPidAlive } from '../../../packages/core/src/state-store.mjs';
 
 const FAKE = fileURLToPath(new URL('../../helpers/fake-builder.mjs', import.meta.url));
 
@@ -29,11 +30,14 @@ test('fake builder: steps, clamped iteration counter, prompt capture and usage l
     const second = await run();
     assert.equal(second.exitCode, 2);
     assert.equal(await readFile(join(dir, 'src/c.txt'), 'utf8'), 'one');
-    assert.ok(existsSync(join(dir, 'pids/child.pid')));
+    const child = Number(await readFile(join(dir, 'pids/child.pid'), 'utf8'));
+    assert.ok(Number.isInteger(child) && child > 0, 'the pid file holds a pid');
+    assert.equal(isPidAlive(child), false, 'the child shares the group, so runProcess ends it with the builder');
     assert.equal(existsSync(join(dir, 'never.txt')), false);
     const third = await run();
     assert.equal(third.exitCode, 2, 'later iterations repeat the last one');
     assert.equal(await readFile(`${scenario}.count`, 'utf8'), '3');
+    assert.equal(isPidAlive(Number(await readFile(join(dir, 'pids/child.pid'), 'utf8'))), false, 'no child outlives the third run either');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

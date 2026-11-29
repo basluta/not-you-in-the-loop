@@ -126,6 +126,40 @@ test('global deny applies even with allow **', async () => {
   }
 });
 
+test('global deny names the constitution and goal wherever they live, and the harness folders', async () => {
+  const { scopeViolations } = await import('../../../packages/core/src/gates/scope.mjs');
+  const f = await fixture({ allow: ['**'], deny: [], locked: [] });
+  try {
+    const text = specText({ allow: ['**'] });
+    const spec = { id: 'SPEC-001', path: 'specs/SPEC-001.md', text, parsed: parseSpec(text) };
+    const config = resolveConfig({ paths: { constitution: 'docs/constitution.md' } });
+    const changedFiles = /** @type {import('../../../packages/core/src/types.mjs').ChangedFile[]} */ (
+      ['docs/constitution.md', 'goals/GOAL.json', '.nyitl/state.json', '.git/config', 'docs/fine.md'].map((path) => ({ status: 'M', path }))
+    );
+    const r = await scopeViolations({ repo: f.repo.dir, spec, config, goalPath: 'goals/GOAL.json', changedFiles });
+    assert.deepEqual(r.violations.map((v) => `${v.path}:${v.rule}`).sort(), [
+      '.git/config:global-deny', '.nyitl/state.json:global-deny', 'docs/constitution.md:global-deny', 'goals/GOAL.json:global-deny',
+    ]);
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
+test('matching is case-sensitive when the repository is', async () => {
+  const { scopeViolations } = await import('../../../packages/core/src/gates/scope.mjs');
+  const f = await fixture();
+  try {
+    await f.repo.git('config', 'core.ignorecase', 'false');
+    const text = specText({ allow: ['src/**'], deny: ['src/secret/**'], locked: [] });
+    const spec = { id: 'SPEC-001', path: 'specs/SPEC-001.md', text, parsed: parseSpec(text) };
+    const changedFiles = /** @type {import('../../../packages/core/src/types.mjs').ChangedFile[]} */ ([{ status: 'A', path: 'SRC/ok.txt' }, { status: 'A', path: 'src/Secret/k.txt' }]);
+    const r = await scopeViolations({ repo: f.repo.dir, spec, config: resolveConfig({}), goalPath: 'specs/GOAL.json', changedFiles });
+    assert.deepEqual(r.violations.map((v) => `${v.path}:${v.rule}`), ['SRC/ok.txt:outside-allow'], 'src/Secret is not src/secret here');
+  } finally {
+    await f.repo.cleanup();
+  }
+});
+
 test('case-only rename outside allow is undone', async (t) => {
   const f = await fixture();
   try {
@@ -213,7 +247,10 @@ test('a file replacing a tracked directory never unstages the allowed files unde
     await rm(join(f.repo.dir, 'src/sub'), { recursive: true });
     await f.repo.write('src/sub', 'a file where a directory was\n');
     const r = await f.gate();
+    assert.equal(r.result.status, 'fail');
     assert.ok(r.violations.some((v) => v.path === 'src/sub'));
+    assert.equal(await f.repo.exists('src/sub'), false, 'the file outside allow is removed');
+    assert.equal(await f.repo.exists('src/sub/keep.txt'), false, 'the allowed deletion under it is not undone');
     assert.equal(await f.repo.git('diff', '--cached', '--name-only'), '', 'the index still matches HEAD');
   } finally {
     await f.repo.cleanup();

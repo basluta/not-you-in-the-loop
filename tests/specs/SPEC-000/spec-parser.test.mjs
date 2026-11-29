@@ -26,6 +26,31 @@ test('classifies EARS forms using only text before SHALL', () => {
   assert.equal(requirements[1].text, 'WHEN a run starts, THE SYSTEM SHALL take the lock.');
 });
 
+test('EARS keywords and SHALL are matched without case', () => {
+  const reqs = ['when a run starts, the system shall take the lock.', 'While paused, the system Shall keep the work.', 'if it crashes, then the system shall run Scope.', 'where a DB is set, the system shall check it.'];
+  assert.deepEqual(parseSpec(specText({ requirements: reqs })).requirements.map((r) => r.kind), ['event', 'state', 'unwanted', 'optional']);
+});
+
+test('the human verification heading is matched without case, also when counting duplicates', () => {
+  const mixed = specText({ objective: null, extraBody: '## Human Verification\n\n**Objective:** I look at it.' });
+  assert.equal(parseSpec(mixed).humanVerification?.objective, 'I look at it.');
+  const twice = specText({ extraBody: '## HUMAN VERIFICATION\n\n**Objective:** again' });
+  assert.throws(() => parseSpec(twice), fieldError('humanVerification'));
+});
+
+test('the section ends at the next heading; body and master specs keep their own rules', () => {
+  const later = ['## Example', '', 'Steps for later. TODO(human) is fine outside the section.'].join('\n');
+  const parsed = parseSpec(specText({ extraBody: `**How I will check it:**\n1. I look.\n\n${later}` }));
+  assert.match(parsed.humanVerification?.text ?? '', /1\. I look\.$/, 'the section stops before ## Example');
+  assert.ok(!parsed.humanVerification?.text.includes('Example'));
+  assert.ok(parsed.body.includes('## Requirements') && parsed.body.includes('## Example'), 'body is the text after the frontmatter');
+  assert.ok(!parsed.body.includes('status: ready'));
+  for (const objective of ['I check the whole goal.', 'TODO']) {
+    const master = parseSpec(specText({ id: 'SPEC-000', kind: 'master', status: null, allow: [], objective }));
+    assert.equal(master.humanVerification?.objective, objective === 'TODO' ? 'TODO(human)' : objective, 'a master spec may carry one, unchecked');
+  }
+});
+
 test('rejects a requirement without SHALL, a wrong prefix and duplicates', () => {
   assert.throws(
     () => parseSpec(specText({ requirements: ['THE SYSTEM SHALL work.', 'The system works.'] })),

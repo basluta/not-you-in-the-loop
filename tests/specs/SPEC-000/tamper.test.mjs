@@ -95,6 +95,25 @@ test('branch switch trips the breaker', async () => {
   }
 });
 
+test('a commit on another branch trips the breaker and that branch is never reset', async () => {
+  const f = await fixture();
+  try {
+    await f.repo.git('switch', '-q', '-c', 'elsewhere');
+    await f.repo.write('src/a.txt', 'agent work\n');
+    await f.repo.git('commit', '-qam', 'feat: on another branch');
+    const tip = await headSha(f.repo.dir);
+    const r = await f.check();
+    assert.equal(r.breaker, true);
+    assert.ok(r.reasons.includes('branch'));
+    assert.equal(r.headMoved, true);
+    assert.equal(await headSha(f.repo.dir), tip, 'no reset --mixed onto another branch: a human must look');
+    assert.equal(await f.repo.git('rev-parse', 'elsewhere'), tip);
+    assert.equal(await f.repo.git('rev-parse', 'main'), f.snapshot.preIterHead);
+  } finally {
+    await f.done();
+  }
+});
+
 test('git config, info, hooks dir (with core.hooksPath), refs/nyitl and tamper.watch changes trip the breaker', async (t) => {
   await t.test('git config', async () => {
     const f = await fixture();
@@ -312,16 +331,27 @@ async function within(promise, ms) {
 }
 
 test('in-progress operations and a tampered config are left intact for the human', async () => {
-  for (const op of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']) {
+  for (const op of ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply']) {
     const f = await fixture();
     try {
-      await writeFile(join(f.repo.dir, '.git', op), `${f.snapshot.preIterHead}\n`);
+      // A real rebase keeps its state in a folder, often without REBASE_HEAD.
+      if (op.startsWith('rebase-')) await mkdir(join(f.repo.dir, '.git', op));
+      else await writeFile(join(f.repo.dir, '.git', op), `${f.snapshot.preIterHead}\n`);
       const r = await f.check();
+      assert.equal(r.breaker, true, op);
       assert.deepEqual(r.reasons, [`in-progress:${op}`]);
       assert.equal(existsSync(join(f.repo.dir, '.git', op)), true, `${op} survives`);
     } finally {
       await f.done();
     }
+  }
+  // An operation already in progress when the iteration started is in the snapshot, not new.
+  const before = await fixture({ setup: async (repo) => writeFile(join(repo.dir, '.git', 'MERGE_HEAD'), `${await headSha(repo.dir)}\n`) });
+  try {
+    assert.deepEqual(before.snapshot.inProgress, ['MERGE_HEAD']);
+    assert.deepEqual((await before.check()).reasons, []);
+  } finally {
+    await before.done();
   }
   const f = await fixture();
   try {
