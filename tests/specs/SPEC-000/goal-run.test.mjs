@@ -422,6 +422,27 @@ test('run refuses while a git merge is in progress, even on a clean tree', async
   }
 });
 
+test('a git operation that starts while run takes the lock is still refused', async () => {
+  const p = await project();
+  try {
+    await writeState(p, { status: 'idle', verifying: { spec: 'SPEC-001', round: 1, verdict: 'pass', note: '', by: 'A <a@x>', reopened: [], preVerifyHead: 'x' } });
+    // The pending verdict's reconciliation is the window: a merge begins during it.
+    /** @type {import('../../../packages/core/src/startup.mjs').ReconcileVerifying} */
+    const reconcileVerifying = async ({ store, state }) => {
+      state.verifying = null;
+      await store.writeState(state);
+      writeFileSync(join(p.dir, '.git', 'MERGE_HEAD'), `${await headSha(p.dir)}\n`);
+      return 'rolledBack';
+    };
+    const r = await run(p, { deps: { reconcileVerifying } });
+    assert.equal(r.exitCode, 1, r.message);
+    assert.match(r.message, /git operation is in progress \(MERGE_HEAD\)/);
+    assert.equal(await p.git('branch', '--list', 'nyitl/*'), '');
+  } finally {
+    await p.cleanup();
+  }
+});
+
 test('a goal with nothing runnable ends idle with exit 0 and says why', async () => {
   for (const specs of [
     [specText({ id: 'SPEC-001', status: 'draft', allow: ['src/**'] })],

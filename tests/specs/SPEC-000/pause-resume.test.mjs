@@ -672,9 +672,13 @@ test('after a crash, resume refuses a git operation in progress unless the itera
     // A crash during closure, before its commit: the rollback would reset the merge away.
     const closing = await project({ scenario });
     try {
-      await deadLock(closing);
+      // Closure persists `closing` before it deletes the snapshot: a crash between leaves both.
+      await crashDuringIteration(closing, async () => {});
       const head = /** @type {string} */ (await headSha(closing.dir));
-      await stateFor(closing, 'running', { iterations: 1 }, { closing: { spec: 'SPEC-001', preCloseHead: head, iteration: 1 } });
+      const s = await readState(closing);
+      s.closing = { spec: 'SPEC-001', preCloseHead: head, iteration: 2 };
+      await store(closing).writeState(s);
+      assert.notEqual(await store(closing).readActiveIteration(), null);
       await writeFile(join(closing.dir, '.git', 'MERGE_HEAD'), `${head}\n`);
       const r = await resume(closing);
       assert.equal(r.exitCode, 1, r.message);

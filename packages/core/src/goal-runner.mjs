@@ -548,6 +548,9 @@ export async function runGoal(opts) {
     }
     const again = await refusal(startup.state);
     if (again) return failure(again);
+    // Checked again under the lock: an operation may have begun meanwhile.
+    const stillBusy = await inProgressProblem(repo);
+    if (stillBusy) return failure(stillBusy);
     if (!(await isClean(repo))) return failure(cleanMessage);
     await store.deleteControl();
     /** @type {State} */
