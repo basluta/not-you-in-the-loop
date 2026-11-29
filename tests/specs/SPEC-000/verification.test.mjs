@@ -704,3 +704,23 @@ test('a spec file that no longer reads built is refused before verifying is pers
     await p.cleanup();
   }
 });
+
+test('a pending verdict under a merge whose first parent is an unrelated root is refused, not a crash', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
+  try {
+    const pre = /** @type {string} */ (await headSha(p.dir));
+    await persistVerifying(store, { preVerifyHead: pre });
+    await p.git('switch', '-q', '--orphan', 'unrelated');
+    await p.write('other.txt', 'unrelated history\n');
+    await p.git('add', '-A');
+    await p.git('commit', '-qm', 'chore: unrelated root');
+    await p.git('merge', '-q', '--allow-unrelated-histories', '-m', 'merge main', 'main');
+    const merged = await headSha(p.dir);
+    await p.git('switch', '-q', 'main');
+    await p.git('reset', '-q', '--hard', 'unrelated');
+    await assert.rejects(reconcileVerifying({ repo: p.dir, store, config: await loadConfig(p.dir), state: await readState(store) }), refusal(/HEAD moved/));
+    assert.equal(await headSha(p.dir), merged);
+  } finally {
+    await p.cleanup();
+  }
+});

@@ -273,7 +273,7 @@ export async function reconcileVerifying({ repo, store, config, state }) {
   if (head && (await isAncestor(repo, v.preVerifyHead, head).catch(() => false))) {
     const line = (await git(repo, ['rev-list', '--first-parent', '--reverse', `${v.preVerifyHead}..${head}`])).stdout.split('\n').filter(Boolean);
     const first = line[0];
-    const parent = first ? (await git(repo, ['rev-parse', `${first}^`])).stdout.trim() : '';
+    const parent = first ? (await git(repo, ['rev-list', '--parents', '-n', '1', first])).stdout.trim().split(' ')[1] : '';
     const t = first && parent === v.preVerifyHead ? await commitTrailers(repo, first) : {};
     if (first && t['Nyitl-Spec']?.includes(v.spec) && t['Nyitl-Round']?.includes(String(v.round)) && t['Nyitl-Verification']?.includes(v.verdict)) {
       const goal = await loadGoal(repo, state.runOptions.goalPath);
