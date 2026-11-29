@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, realpath } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, realpath, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -129,16 +129,33 @@ test('builder crash still runs Scope and checkpoints the work', async () => {
   }
 });
 
-test('builder timeout is a builder gate failure', async () => {
+test('builder timeout is a builder gate failure; Scope still runs and the work is checkpointed', async () => {
   const p = await project({ budget: { iteration_timeout_ms: 500 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }, { sleepMs: 5000 }]] } });
   try {
-    const { result } = await iterate(p);
+    const spy = spyAuditor();
+    const { result } = await iterate(p, { deps: { auditorGate: spy.gate } });
+    assert.equal(result.verdict, 'fail');
     assert.equal(result.receipt.builder.timedOut, true);
+    assert.equal(result.receipt.gates.find((g) => g.name === 'scope')?.status, 'pass');
     const builder = result.receipt.gates.find((g) => g.name === 'builder');
     assert.equal(builder?.status, 'fail');
     assert.match(builder?.details ?? '', /timed out/);
+    assert.equal(await p.git('show', 'HEAD:src/value.txt'), 'ok', 'the work is checkpointed');
+    assert.equal(await p.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [builder]');
+    for (const name of ['test', 'auditor']) assert.equal(result.receipt.gates.find((g) => g.name === name)?.status, 'skip', name);
+    assert.equal(spy.calls.length, 0);
   } finally {
     await p.cleanup();
+  }
+  const q = await project({ budget: { iteration_timeout_ms: 500 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }, { write: 'docs/out.txt', content: 'x' }, { sleepMs: 5000 }]] } });
+  try {
+    const { result } = await iterate(q);
+    assert.equal(result.receipt.builder.timedOut, true);
+    assert.equal(result.receipt.gates.find((g) => g.name === 'scope')?.status, 'fail', 'Scope runs after a timeout too');
+    assert.equal(await q.exists('docs/out.txt'), false, 'the out-of-scope file is restored');
+    assert.equal(await q.git('show', 'HEAD:src/value.txt'), 'ok');
+  } finally {
+    await q.cleanup();
   }
 });
 
@@ -466,7 +483,50 @@ test('when test and verify side effects both fail, the checkpoint names verify-s
   try {
     const { result } = await iterate(p);
     assert.equal(result.receipt.gates.find((g) => g.name === 'test')?.status, 'fail');
+    assert.equal(result.receipt.gates.find((g) => g.name === 'scope')?.status, 'pass');
+    assert.equal(result.receipt.gates.find((g) => g.name === 'verify-side-effects')?.status, 'fail');
     assert.equal(await p.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [verify-side-effects]');
+    // The same side effect with a passing test gives the same signature: it comes from the side effect.
+    const q = await project({
+      locked: ['tests/locked.test.mjs'],
+      verifyTest: `echo cheated > tests/locked.test.mjs; ${OK}`,
+      files: { 'tests/locked.test.mjs': 'locked\n' },
+      scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] },
+    });
+    try {
+      const passing = (await iterate(q)).result;
+      assert.equal(passing.receipt.gates.find((g) => g.name === 'test')?.status, 'pass');
+      assert.ok(result.receipt.failureSignature);
+      assert.equal(result.receipt.failureSignature, passing.receipt.failureSignature);
+    } finally {
+      await q.cleanup();
+    }
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a passing custom gate that edits a file out of scope fails the iteration before the auditor', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    const spy = spyAuditor();
+    const { result } = await iterate(p, {
+      deps: { auditorGate: spy.gate },
+      configure: (c) => {
+        c.gates = [{
+          name: 'format',
+          run: async () => {
+            await writeFile(join(p.dir, 'README.md'), 'format rewrote this\n');
+            return { status: 'pass', details: 'formatted' };
+          },
+        }];
+      },
+    });
+    assert.equal(result.verdict, 'fail');
+    assert.equal(result.receipt.gates.find((g) => g.name === 'format')?.status, 'pass');
+    assert.equal(result.receipt.gates.find((g) => g.name === 'verify-side-effects')?.status, 'fail');
+    assert.equal(spy.calls.length, 0, 'the auditor never sees a tree the gates changed');
+    assert.equal(await p.read('README.md').catch(() => null), null, 'README.md is restored');
   } finally {
     await p.cleanup();
   }
