@@ -106,7 +106,7 @@ test('pass writes done, commits with verification trailers and runs project hook
 test('the verdict commit: scoped header, config trailers only, the note wrapped there and kept as typed in the receipt', async () => {
   const commit = { type: 'feat', scope: 'core', trailers: { 'Changelog-IT': 'feature only' } };
   const { p, store } = await verifyProject(
-    [{ id: 'SPEC-001', status: 'built', commit }, { id: 'SPEC-002', status: 'built', commit: { ...commit, scope: 'x'.repeat(120) } }],
+    [{ id: 'SPEC-001', status: 'built', commit }, { id: 'SPEC-002', status: 'built', commit: { ...commit, scope: 'x'.repeat(80) } }],
     {},
     { commit: { trailers: { 'Team-Ticket': 'NY-1' } } },
   );
@@ -115,12 +115,17 @@ test('the verdict commit: scoped header, config trailers only, the note wrapped 
     for (const [specId, verdict] of /** @type {const} */ ([['SPEC-001', 'fail'], ['SPEC-002', 'pass']])) {
       await recordVerdict({ ...(await context(p, store)), specId, verdict, note, by: BY });
       const lines = (await p.git('log', '-1', '--format=%B')).split('\n');
-      if (specId === 'SPEC-001') assert.equal(lines[0], 'chore(core): reopen SPEC-001 after human verification');
-      else assert.equal(lines[0].length, 100, 'the header is truncated');
-      const body = lines.slice(2, lines.indexOf('', 2));
-      assert.ok(body.length > 2 && body.every((l) => l.length <= 80), `${verdict}: ${body.join('|')}`);
-      assert.ok(lines.includes('Team-Ticket: NY-1'), verdict);
-      assert.ok(!lines.some((l) => l.startsWith('Changelog-IT')), `${verdict}: a spec trailer stays out of the verdict commit`);
+      assert.equal(lines[0], specId === 'SPEC-001' ? 'chore(core): reopen SPEC-001 after human verification' : `chore(${'x'.repeat(80)}): verify SPEC`);
+      assert.equal(lines[1], '');
+      const sep = lines.indexOf('', 2);
+      assert.ok(sep > 2, 'a blank line separates the body from the trailers');
+      const body = lines.slice(2, sep);
+      assert.ok(body.every((l) => l.length <= 80), `${verdict}: ${body.join('|')}`);
+      assert.equal(body.at(-1), 'Checked twice.');
+      assert.equal(body.slice(0, -1).join(' '), note.split('\n')[0], 'the first paragraph is wrapped, not changed');
+      const trailers = await commitTrailers(p.dir, /** @type {string} */ (await headSha(p.dir)));
+      assert.deepEqual(trailers['Team-Ticket'], ['NY-1'], verdict);
+      assert.equal(trailers['Changelog-IT'], undefined, `${verdict}: a spec trailer stays out of the verdict commit`);
       assert.equal((await readVerification(store, specId, 1)).note, note, 'the receipt keeps the note unwrapped');
     }
   } finally {
@@ -502,7 +507,8 @@ test('a commit on top of preVerifyHead while a verdict is pending is refused, no
     await p.git('add', '-A');
     await p.git('commit', '-qm', 'feat: human work');
     const head = await headSha(p.dir);
-    const preVerifyHead = /** @type {string} */ ((await readState(store)).verifying?.preVerifyHead);
+    const preVerifyHead = await p.git('rev-parse', 'HEAD~1');
+    assert.equal((await readState(store)).verifying?.preVerifyHead, preVerifyHead);
     await assert.rejects(
       reconcileVerifying({ repo: p.dir, store, config: await loadConfig(p.dir), state: await readState(store) }),
       refusal(new RegExp(`HEAD moved[\\s\\S]*reset main to ${preVerifyHead} yourself and run the command again`)),
@@ -556,23 +562,33 @@ test('crash before the commit of a fail rolls back every reopened spec, even a h
       { id: 'SPEC-001', status: 'built' },
       { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'] },
       { id: 'SPEC-003', status: 'built', dependsOn: ['SPEC-002'] },
+      { id: 'SPEC-004', status: 'built' },
     ]);
     try {
       const files = ['specs/SPEC-001.md', 'specs/SPEC-002.md', 'specs/SPEC-003.md'];
       // As recordVerdict leaves it; an entry from before `files` existed restores the whole folder.
-      await persistVerifying(store, { preVerifyHead: /** @type {string} */ (await headSha(p.dir)), reopened: ['SPEC-002', 'SPEC-003'], ...(named ? { files } : {}) });
+      await persistVerifying(store, { verdict: 'fail', preVerifyHead: /** @type {string} */ (await headSha(p.dir)), reopened: ['SPEC-002', 'SPEC-003'], ...(named ? { files } : {}) });
       for (const f of files.slice(0, 2)) await p.write(f, (await p.read(f)).replace('status: built', 'status: ready'));
       await p.write(files[2], (await p.read(files[2])).slice(0, 20));
-      await p.git('add', '-A');
+      // The human's own staged edits, one of them inside the specs folder.
+      const other = `${await p.read('specs/SPEC-004.md')}\nA note the human added.\n`;
+      await p.write('specs/SPEC-004.md', other);
       await p.write('.gitignore', '.nyitl/\nnode_modules/\n');
+      await p.git('add', '-A');
       assert.equal(await reconcileVerifying({ repo: p.dir, store, config: await loadConfig(p.dir), state: await readState(store) }), 'rolledBack');
       for (const id of ['SPEC-001', 'SPEC-002', 'SPEC-003']) assert.equal(await statusOf(p, id), 'built', `${id} (files named: ${named})`);
-      assert.equal(await p.git('diff', '--cached', '--name-only'), '');
-      assert.equal(await p.git('status', '--porcelain', '--', 'specs'), '');
+      assert.equal(await p.git('status', '--porcelain', '--', ...files), '', 'restored on disk and in the index');
+      if (named) {
+        assert.equal(await p.read('specs/SPEC-004.md'), other, 'a spec outside the entry is left alone');
+        assert.equal(await p.git('diff', '--cached', '--name-only'), '.gitignore\nspecs/SPEC-004.md');
+      } else {
+        assert.equal(await p.git('diff', '--cached', '--name-only'), '.gitignore', 'an older entry restores the whole folder');
+      }
       assert.equal(await p.read('.gitignore'), '.nyitl/\nnode_modules/\n', 'a tracked edit outside the specs survives');
       const s = await readState(store);
       assert.equal(s.verifying, null);
-      for (const id of ['SPEC-002', 'SPEC-003']) assert.deepEqual([s.specs[id].round, s.specs[id].reopenFeedback], [1, []], id);
+      assert.equal(s.status, 'awaiting-verification');
+      for (const id of ['SPEC-001', 'SPEC-002', 'SPEC-003']) assert.deepEqual([s.specs[id].status, s.specs[id].round, s.specs[id].reopenFeedback], ['built', 1, []], id);
     } finally {
       await p.cleanup();
     }
@@ -600,7 +616,11 @@ test('a replay through the shared startup runs onSpecVerified and keeps its fail
     assert.equal(startup.state?.verifying, null, 'the startup hands back the state after the replay');
     assert.equal(startup.state?.status, 'done');
     assert.equal(startup.state?.specs['SPEC-001'].status, 'done');
-    assert.deepEqual((await readVerification(store, 'SPEC-001', 1)).warnings, ['hook onSpecVerified failed: notifier down']);
+    const onDisk = await readState(store);
+    assert.deepEqual([onDisk.verifying, onDisk.status, onDisk.specs['SPEC-001'].status], [null, 'done', 'done']);
+    const receipt = await readVerification(store, 'SPEC-001', 1);
+    assert.equal(receipt.commit, await headSha(p.dir));
+    assert.deepEqual(receipt.warnings, ['hook onSpecVerified failed: notifier down']);
   } finally {
     await p.cleanup();
   }
@@ -674,28 +694,37 @@ async function reopenAndRebuild(note) {
   const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
   const firstPromptFile = join(probeDir, 'first-prompt.md');
   const promptFile = join(probeDir, 'prompt.md');
-  const p = await makeProject({
-    specs: [specText({ allow: ['src/**'], verifyTest: OK })],
-    // Round 1 builds; round 2 fails once, then passes with a prompt that has a last receipt.
-    scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }], [{ savePrompt: firstPromptFile }, { write: 'src/value.txt', content: 'no' }], [{ savePrompt: promptFile }, { write: 'src/value.txt', content: 'ok' }, { write: 'src/extra.txt', content: 'fixed' }]] },
-  });
-  const store = createStore(p.dir);
-  const built = await runGoal({ cwd: p.dir, log: () => {} });
-  assert.equal(built.exitCode, 4, built.message);
-  await recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'fail', note, by: BY });
-  /** @type {unknown[]} */
-  const seen = [];
-  /** @type {import('../../../packages/core/src/types.mjs').Gate} */
-  const auditorGate = { name: 'auditor', run: async (ctx) => { seen.push({ round: ctx.round, reopenFeedback: ctx.reopenFeedback }); return { status: 'skip', details: 'spy' }; } };
-  const again = await runGoal({ cwd: p.dir, log: () => {}, deps: { auditorGate } });
-  assert.equal(again.exitCode, 4, again.message);
-  return {
-    p, store, seen, firstPrompt: await readFile(firstPromptFile, 'utf8'), prompt: await readFile(promptFile, 'utf8'),
-    async cleanup() {
-      await p.cleanup();
-      await rm(probeDir, { recursive: true, force: true });
-    },
+  /** @type {TestProject|undefined} */
+  let p;
+  const cleanup = async () => {
+    await p?.cleanup();
+    await rm(probeDir, { recursive: true, force: true });
   };
+  try {
+    p = await makeProject({
+      specs: [specText({ allow: ['src/**'], verifyTest: OK })],
+      // Round 1 builds; round 2 fails once, then passes with a prompt that has a last receipt.
+      scenario: { iterations: [
+        [{ write: 'src/value.txt', content: 'ok' }, { usage: { inputTokens: 100, outputTokens: 0, costUsd: 1 } }],
+        [{ savePrompt: firstPromptFile }, { write: 'src/value.txt', content: 'no' }, { usage: { inputTokens: 10, outputTokens: 0, costUsd: 0.1 } }],
+        [{ savePrompt: promptFile }, { write: 'src/value.txt', content: 'ok' }, { write: 'src/extra.txt', content: 'fixed' }, { usage: { inputTokens: 20, outputTokens: 0, costUsd: 0.2 } }],
+      ] },
+    });
+    const store = createStore(p.dir);
+    const built = await runGoal({ cwd: p.dir, log: () => {} });
+    assert.equal(built.exitCode, 4, built.message);
+    await recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'fail', note, by: BY });
+    /** @type {unknown[]} */
+    const seen = [];
+    /** @type {import('../../../packages/core/src/types.mjs').Gate} */
+    const auditorGate = { name: 'auditor', run: async (ctx) => { seen.push({ round: ctx.round, reopenFeedback: ctx.reopenFeedback }); return { status: 'skip', details: 'spy' }; } };
+    const again = await runGoal({ cwd: p.dir, log: () => {}, deps: { auditorGate } });
+    assert.equal(again.exitCode, 4, again.message);
+    return { p, store, seen, firstPrompt: await readFile(firstPromptFile, 'utf8'), prompt: await readFile(promptFile, 'utf8'), cleanup };
+  } catch (e) {
+    await cleanup();
+    throw e;
+  }
 }
 
 test('the next iteration prompt of a reopened spec starts with the note, and the gate ctx carries it', async () => {
@@ -734,8 +763,17 @@ test('reopenFeedback is cleared when the spec is built again', async () => {
     assert.equal(s.specs['SPEC-001'].iterations, 3);
     assert.deepEqual((await readdir(r.store.paths.receipts('SPEC-001'))).sort(), ['0001.json', '0002.json', '0003.json', 'verification-1.json']);
     for (const n of [1, 2, 3]) assert.ok(await r.p.git('rev-parse', '--verify', `refs/nyitl/checkpoints/SPEC-001/iter-${n}`), `iter-${n}`);
+    const refs = await Promise.all([1, 2, 3].map((n) => r.p.git('rev-parse', `refs/nyitl/checkpoints/SPEC-001/iter-${n}`)));
+    assert.equal(new Set(refs).size, 3);
+    const rounds = await Promise.all(['0001.json', '0002.json', '0003.json'].map(async (f) => JSON.parse(await readFile(join(r.store.paths.receipts('SPEC-001'), f), 'utf8')).round));
+    assert.deepEqual(rounds, [1, 2, 2]);
     const trailers = await commitTrailers(r.p.dir, /** @type {string} */ (await headSha(r.p.dir)));
-    assert.deepEqual([trailers['Nyitl-Round'], trailers['Nyitl-Iterations']], [['2'], ['2']], 'the closure counts the current round only');
+    assert.deepEqual(
+      [trailers['Nyitl-Round'], trailers['Nyitl-Iterations'], trailers['Nyitl-Tokens'], trailers['Nyitl-Cost-USD']],
+      [['2'], ['2'], ['30'], ['0.3']],
+      'the closure counts the current round only',
+    );
+    assert.deepEqual([s.specs['SPEC-001'].tokens, Number(s.specs['SPEC-001'].costUsd.toFixed(4))], [130, 1.3], 'the state keeps the whole spec');
   } finally {
     await r.cleanup();
   }
@@ -744,14 +782,16 @@ test('reopenFeedback is cleared when the spec is built again', async () => {
 test('a reopened dependent hears the upstream note under the upstream spec name', async () => {
   const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
   const promptFile = join(probeDir, 'dependent.md');
-  const p = await makeProject({
-    specs: [specText({ id: 'SPEC-001', allow: ['src/a/**'], verifyTest: 'true' }), specText({ id: 'SPEC-002', allow: ['src/b/**'], dependsOn: ['SPEC-001'], verifyTest: 'true' })],
-    scenario: { iterations: [
-      [{ write: 'src/a/x.txt', content: '1' }], [{ write: 'src/b/x.txt', content: '1' }],
-      [{ write: 'src/a/x.txt', content: '2' }], [{ savePrompt: promptFile }, { write: 'src/b/x.txt', content: '2' }],
-    ] },
-  });
+  /** @type {TestProject|undefined} */
+  let p;
   try {
+    p = await makeProject({
+      specs: [specText({ id: 'SPEC-001', allow: ['src/a/**'], verifyTest: 'true' }), specText({ id: 'SPEC-002', allow: ['src/b/**'], dependsOn: ['SPEC-001'], verifyTest: 'true' })],
+      scenario: { iterations: [
+        [{ write: 'src/a/x.txt', content: '1' }], [{ write: 'src/b/x.txt', content: '1' }],
+        [{ write: 'src/a/x.txt', content: '2' }], [{ savePrompt: promptFile }, { write: 'src/b/x.txt', content: '2' }],
+      ] },
+    });
     const store = createStore(p.dir);
     assert.equal((await runGoal({ cwd: p.dir, log: () => {} })).exitCode, 4);
     const note = 'The first feature breaks the second one.';
@@ -762,7 +802,7 @@ test('a reopened dependent hears the upstream note under the upstream spec name'
     assert.ok(prompt.includes(`## SPEC-001, round 1\n\n${note}`), prompt);
     assert.ok(!prompt.includes('## SPEC-002, round'), 'the note is attributed to the spec that failed');
   } finally {
-    await p.cleanup();
+    await p?.cleanup();
     await rm(probeDir, { recursive: true, force: true });
   }
 });
@@ -858,12 +898,14 @@ test('a pending verdict under a merge whose first parent is an unrelated root is
 });
 
 test('a pending verdict names the spec files it rewrites', async () => {
-  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'] }]);
+  const { p, store } = await verifyProject([
+    { id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'] }, { id: 'SPEC-003', status: 'built', dependsOn: ['SPEC-002'] },
+  ]);
   try {
     await writeHook(p, 'pre-commit', '#!/bin/sh\ncp .nyitl/state.json .git/state-during-commit.json\n');
     await recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'fail', note: 'the page is blank', by: BY });
     const during = JSON.parse(await readFile(join(p.dir, '.git', 'state-during-commit.json'), 'utf8'));
-    assert.deepEqual(during.verifying.files, ['specs/SPEC-001.md', 'specs/SPEC-002.md']);
+    assert.deepEqual(during.verifying.files, ['specs/SPEC-001.md', 'specs/SPEC-002.md', 'specs/SPEC-003.md'], 'the transitive dependents too');
   } finally {
     await p.cleanup();
   }

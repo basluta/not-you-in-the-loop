@@ -101,12 +101,11 @@ test('verdict message: pass without note has no body; fail wraps the note at 80;
 });
 
 test('verdict header is truncated to 100 and the spec trailers stay out of it', () => {
-  const frontmatter = fm({ commit: { type: 'feat', scope: 's'.repeat(120), trailers: { 'Changelog-IT': 'feature only' } } });
-  for (const verdict of /** @type {const} */ (['pass', 'fail'])) {
+  const scope = 's'.repeat(80);
+  const frontmatter = fm({ commit: { type: 'feat', scope, trailers: { 'Changelog-IT': 'feature only' } } });
+  for (const [verdict, action] of /** @type {const} */ ([['pass', 'verify'], ['fail', 'reopen']])) {
     const m = buildVerdictMessage({ frontmatter, configTrailers: { 'Team-Ticket': 'NY-1' }, specId: 'SPEC-001', round: 1, verdict, note: 'seen', by: 'A <a@x>', reopened: [] });
-    const header = m.split('\n')[0];
-    assert.equal(header.length, 100, verdict);
-    assert.ok(header.startsWith('chore(sss'), verdict);
+    assert.equal(m.split('\n')[0], `chore(${scope}): ${action} SPEC`, verdict);
     assert.match(m, /^Team-Ticket: NY-1$/m, 'the config trailers are kept');
     assert.doesNotMatch(m, /Changelog-IT/, 'a spec trailer describes the feature, not the verdict');
   }
