@@ -69,7 +69,7 @@ async function waitFor(file) {
 test('unknown commands and flags exit 1 with usage', async () => {
   const dir = await plainDir();
   try {
-    for (const argv of [[], ['frobnicate'], ['run', '--bogus'], ['status', 'extra'], ['resume', '--max-usd'], ['pause', '--json']]) {
+    for (const argv of [[], ['frobnicate'], ['run', '--bogus'], ['status', 'extra'], ['resume', '--max-usd'], ['pause', '--json'], ['verify', '--pass'], ['verify', '--verdict', 'pass'], ['verify', 'SPEC-001', 'SPEC-002']]) {
       const { io, out, err } = scriptedIo(dir);
       assert.equal(await main(argv, io), 1, argv.join(' '));
       assert.match(err.text, /usage: nyitl/, argv.join(' '));
@@ -213,6 +213,45 @@ test('run and resume forward their options; pause without a runner exits 1', asy
   }
 });
 
+test('run forwards --spec, --adapter and --goal', async () => {
+  const p = await makeProject({
+    specs: [specText({ id: 'SPEC-001', allow: ['src/**'], verifyTest: OK }), specText({ id: 'SPEC-002', allow: ['lib/**'] })],
+    scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] },
+    files: { 'specs/GOAL-alt.json': `${JSON.stringify({ id: 'GOAL-alt', specs: ['SPEC-002'] })}\n` },
+  });
+  try {
+    const all = scriptedIo(p.dir);
+    assert.equal(await main(['run', '--dry-run'], all.io), 0, all.err.text);
+    assert.match(all.out.text, /^goal GOAL-test \(specs\/GOAL\.json\)$/m);
+    assert.match(all.out.text, /SPEC-001 budget/);
+    assert.match(all.out.text, /SPEC-002 budget/);
+    const one = scriptedIo(p.dir);
+    assert.equal(await main(['run', '--dry-run', '--spec', 'SPEC-001'], one.io), 0, one.err.text);
+    assert.match(one.out.text, /SPEC-001 budget/);
+    assert.doesNotMatch(one.out.text, /SPEC-002 budget/);
+    const missing = scriptedIo(p.dir);
+    assert.equal(await main(['run', '--dry-run', '--spec', 'SPEC-009'], missing.io), 1);
+    assert.match(missing.err.text, /SPEC-009/);
+    const alt = scriptedIo(p.dir);
+    assert.equal(await main(['run', '--dry-run', '--goal', 'specs/GOAL-alt.json'], alt.io), 0, alt.err.text);
+    assert.match(alt.out.text, /^goal GOAL-alt \(specs\/GOAL-alt\.json\)$/m);
+    assert.doesNotMatch(alt.out.text, /SPEC-001 budget/);
+    const adapter = scriptedIo(p.dir);
+    assert.equal(await main(['run', '--dry-run', '--adapter', 'no-such-adapter'], adapter.io), 1);
+    assert.match(adapter.err.text, /no-such-adapter/);
+    assert.equal(existsSync(join(p.dir, '.nyitl', 'state.json')), false, 'a dry run writes no state');
+    const run = scriptedIo(p.dir);
+    assert.equal(await main(['run', '--spec', 'SPEC-001', '--adapter', 'command'], run.io), 4, run.err.text);
+    const s = /** @type {State} */ (await createStore(p.dir).readState());
+    assert.deepEqual([s.runOptions.targetSpec, s.runOptions.adapter, s.runOptions.goalPath], ['SPEC-001', 'command', 'specs/GOAL.json']);
+    assert.equal(await statusOf(p, 'SPEC-001'), 'built');
+    assert.equal(s.specs['SPEC-002'].iterations, 0, 'the spec outside --spec never ran');
+    assert.equal(await statusOf(p, 'SPEC-002'), 'ready');
+  } finally {
+    await p.cleanup();
+  }
+});
+
 test('verify without a TTY exits 1 and writes nothing', async () => {
   const p = await makeProject({ specs: [specText({ status: 'built' })], scenario: { iterations: [[]] } });
   try {
@@ -220,6 +259,14 @@ test('verify without a TTY exits 1 and writes nothing', async () => {
     assert.equal(r.status, 1);
     assert.match(r.stderr, /human verification needs a human at the terminal/);
     assert.equal(existsSync(join(p.dir, '.nyitl')), false);
+    // Half a terminal is not enough: input piped into a terminal session, or output piped away from one.
+    for (const stream of ['stdin', 'stdout']) {
+      const fake = `data:text/javascript,process.${stream}.isTTY = true;`;
+      const half = spawnSync(process.execPath, ['--import', fake, BIN, 'verify'], { cwd: p.dir, encoding: 'utf8', input: 'pass\ny\n' });
+      assert.equal(half.status, 1, `only ${stream} is a TTY: ${half.stderr}`);
+      assert.match(half.stderr, /human verification needs a human at the terminal/);
+      assert.equal(existsSync(join(p.dir, '.nyitl')), false);
+    }
   } finally {
     await p.cleanup();
   }
@@ -300,6 +347,67 @@ test('scripted verify session: pass with confirmation, empty fail note re-asked,
   }
 });
 
+test('a verify session follows the dependency chain: a pass unlocks, a fail reopens, a skip leaves waiting', async () => {
+  const chain = [{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'] }];
+  const passed = await verifyProject(chain);
+  try {
+    const { io, out, err } = scriptedIo(passed.dir, { input: 'pass\n\ny\nskip\n' });
+    assert.equal(await main(['verify'], io), 0, err.text);
+    assert.match(out.text, /recorded: SPEC-001 done[\s\S]*\nSPEC-002: /, 'the dependent is offered in the same session');
+    assert.match(out.text, /SPEC-002 skipped: it stays built/);
+    assert.equal(await statusOf(passed, 'SPEC-001'), 'done');
+    assert.equal(await statusOf(passed, 'SPEC-002'), 'built');
+  } finally {
+    await passed.cleanup();
+  }
+  const failed = await verifyProject(chain);
+  try {
+    const { io, out, err } = scriptedIo(failed.dir, { input: 'fail\nit is blank\ny\n' });
+    assert.equal(await main(['verify'], io), 0, err.text);
+    assert.match(out.text, /recorded: SPEC-001 reopened for the next nyitl run \(commit [0-9a-f]{12}; reopened SPEC-002\)/);
+    assert.ok(!out.text.includes('\nSPEC-002: '), `a reopened dependent is not offered:\n${out.text}`);
+    assert.equal(await statusOf(failed, 'SPEC-002'), 'ready');
+  } finally {
+    await failed.cleanup();
+  }
+  const skipped = await verifyProject(chain);
+  try {
+    const { io, out, err } = scriptedIo(skipped.dir, { input: 'skip\n' });
+    assert.equal(await main(['verify'], io), 0, err.text);
+    assert.match(out.text, /waiting: SPEC-002 needs SPEC-001 to be done first/);
+    assert.ok(!out.text.includes('\nSPEC-002: '));
+  } finally {
+    await skipped.cleanup();
+  }
+});
+
+test('verify with nothing built exits 0 and says so; a rejected verdict commit gives the note back', async () => {
+  const none = await verifyProject([{ id: 'SPEC-001', status: 'ready' }]);
+  try {
+    const { io, out, err } = scriptedIo(none.dir);
+    assert.equal(await main(['verify'], io), 0, err.text);
+    assert.equal(out.text, 'nothing awaits verification\n');
+  } finally {
+    await none.cleanup();
+  }
+  const rejected = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
+  try {
+    const hooks = join(rejected.dir, '.git', 'hooks');
+    await mkdir(hooks, { recursive: true });
+    await writeFile(join(hooks, 'commit-msg'), '#!/bin/sh\necho "rejected by policy" >&2\nexit 1\n');
+    await chmod(join(hooks, 'commit-msg'), 0o755);
+    const head = await headSha(rejected.dir);
+    const { io, err } = scriptedIo(rejected.dir, { input: 'fail\nthe save button does nothing\ny\n' });
+    assert.equal(await main(['verify'], io), 1);
+    assert.match(err.text, /the verdict commit failed[\s\S]*rejected by policy[\s\S]*Your note, to retry without retyping it:\nthe save button does nothing/);
+    assert.equal(await headSha(rejected.dir), head);
+    assert.equal(await statusOf(rejected, 'SPEC-001'), 'built');
+    assert.equal(existsSync(join(rejected.dir, '.nyitl', 'run.lock')), false);
+  } finally {
+    await rejected.cleanup();
+  }
+});
+
 test('verify shows the real final commit, the round figures and the last receipt', async () => {
   const usage = { usage: { inputTokens: 1200, outputTokens: 300, costUsd: 0.42 } };
   const p = await makeProject({ specs: [specText({ allow: ['src/**'], verifyTest: OK })], scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }, usage]] } });
@@ -316,7 +424,7 @@ test('verify shows the real final commit, the round figures and the last receipt
       const { io, out, err } = scriptedIo(p.dir, { input: 'skip\n' });
       assert.equal(await main(['verify'], io), 0, err.text);
       assert.ok(out.text.includes(`final commit: ${built.slice(0, 12)} feat: demo feature`), `${drop ? 'found in git' : 'from the state'}: ${out.text}`);
-      assert.match(out.text, /machine work: round 1, 1 iterations, \d+ tokens, \$\d+\.\d\d/);
+      assert.match(out.text, /machine work: round 1, 1 iterations, 1500 tokens, \$0\.42/);
       assert.match(out.text, /last receipt: scope pass, .*test pass/);
     }
   } finally {
