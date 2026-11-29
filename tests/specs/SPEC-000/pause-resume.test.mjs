@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, readFile, mkdtemp, rm, realpath, mkdir } from 'node:fs/promises';
+import { writeFile, readFile, mkdtemp, rm, realpath, mkdir, rename, readdir, symlink, chmod } from 'node:fs/promises';
 import { existsSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -14,6 +14,9 @@ import { createStore, newState, newSpecState } from '../../../packages/core/src/
 import { loadConfig } from '../../../packages/core/src/config.mjs';
 import { takeSnapshot } from '../../../packages/core/src/tamper.mjs';
 import { headSha, checkpointCommit, commitTrailers } from '../../../packages/core/src/git.mjs';
+import { isCaseInsensitive } from '../../../packages/core/src/gates/scope.mjs';
+import { recordVerdict } from '../../../packages/core/src/verification.mjs';
+import { loadSpecIndex, loadGoal } from '../../../packages/core/src/spec-index.mjs';
 
 const OK = 'test "$(cat src/value.txt 2>/dev/null)" = ok';
 const CORE = new URL('../../../packages/core/src/index.mjs', import.meta.url).href;
@@ -691,5 +694,161 @@ test('runOptions survive pause and resume', async () => {
     assert.deepEqual((await readState(p)).runOptions, { goalPath: 'specs/GOAL.json', targetSpec: 'SPEC-001', adapter: null, maxIterations: 5, maxUsd: 7 });
   } finally {
     await p.cleanup();
+  }
+});
+
+/**
+ * Rewrites the committed nyitl.config.mjs with extra source: `header` goes on
+ * top, `fields` into the exported object; then commits it.
+ * @param {import('../../helpers/repo.mjs').TestProject} p
+ * @param {string} header
+ * @param {string} fields
+ */
+async function extendConfig(p, header, fields) {
+  const text = await p.read('nyitl.config.mjs');
+  await p.write('nyitl.config.mjs', `${header}\n${text.replace(/\n};\s*$/, `,\n  ${fields}\n};\n`)}`);
+  await p.git('commit', '-qam', 'chore: config hooks');
+}
+
+/** @param {import('../../helpers/repo.mjs').TestProject} p @param {string} body */
+async function commitMsgHook(p, body) {
+  const hook = join(p.dir, '.git', 'hooks', 'commit-msg');
+  await mkdir(join(p.dir, '.git', 'hooks'), { recursive: true });
+  await writeFile(hook, body);
+  await chmod(hook, 0o755);
+}
+
+test('crash recovery restores a builder-edited config, goal and spec before reading them', async () => {
+  const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
+  const marker = join(probeDir, 'config-ran');
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    const goal = await p.read('specs/GOAL.json');
+    const spec = await p.read('specs/SPEC-001.md');
+    await crashDuringIteration(p, async (q) => {
+      await q.write('nyitl.config.mjs', `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'ran');\n${await q.read('nyitl.config.mjs')}`);
+      await q.write('specs/SPEC-001.md', spec.replace('["src/**"]', '["**"]'));
+      await q.write('specs/GOAL.json', '{ "id": ');
+      await q.write('specs/SPEC-099.md', 'not a spec');
+      await q.write('docs/out.txt', 'out of scope\n');
+    });
+    const lines = /** @type {string[]} */ ([]);
+    const r = await resume(p, {}, lines);
+    assert.equal(r.exitCode, 4, r.message);
+    assert.equal(existsSync(marker), false, 'the edited config never ran');
+    assert.equal(await p.read('specs/GOAL.json'), goal);
+    assert.equal(await p.exists('specs/SPEC-099.md'), false);
+    assert.equal(await p.exists('docs/out.txt'), false, 'Scope used the trusted spec');
+    const restored = lines.find((l) => l.startsWith('crash recovery restored: ')) ?? '';
+    for (const path of ['nyitl.config.mjs', 'specs/GOAL.json', 'specs/SPEC-001.md', 'specs/SPEC-099.md']) assert.ok(restored.includes(`${path} [global-deny]`), `${path}: ${restored}`);
+  } finally {
+    await p.cleanup();
+    await rm(probeDir, { recursive: true, force: true });
+  }
+});
+
+test('crash recovery sees a case-only rename of a locked file', { skip: process.platform !== 'darwin' && process.platform !== 'win32' && 'needs a case-insensitive filesystem' }, async () => {
+  const p = await makeProject({ specs: [specText({ allow: ['src/**'], locked: ['src/locked.txt'], verifyTest: OK })], files: { 'src/locked.txt': 'locked\n' }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    if (!(await isCaseInsensitive(p.dir))) return;
+    await crashDuringIteration(p, async (q) => {
+      await rename(join(q.dir, 'src', 'locked.txt'), join(q.dir, 'src', 'LOCKED.txt'));
+    });
+    const lines = /** @type {string[]} */ ([]);
+    const r = await resume(p, {}, lines);
+    assert.equal(r.exitCode, 4, r.message);
+    assert.ok(lines.some((l) => /^crash recovery restored: .*\[locked\]/.test(l)), lines.join('\n'));
+    assert.ok((await readdir(join(p.dir, 'src'))).includes('locked.txt'));
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('resume preflights the closure message before the builder runs again', async () => {
+  const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
+  const started = join(probeDir, 'started');
+  const p = await project({ scenario: { iterations: [[{ savePrompt: started }, { write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    await stateFor(p, 'paused', { iterations: 1 });
+    await commitMsgHook(p, '#!/bin/sh\necho "subject rejected" >&2\nexit 1\n');
+    const r = await resume(p);
+    assert.equal(r.exitCode, 1);
+    assert.match(r.message, /commit-msg rejects the closure message[\s\S]*subject rejected/);
+    assert.equal(existsSync(started), false, 'no builder iteration was spent');
+    assert.equal((await readState(p)).status, 'failed');
+  } finally {
+    await p.cleanup();
+    await rm(probeDir, { recursive: true, force: true });
+  }
+});
+
+test('onBreaker runs on a crash-recovery tamper and its exception lands in the receipt', async () => {
+  const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
+  const marker = join(probeDir, 'breaker');
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    await extendConfig(p, "import { writeFileSync } from 'node:fs';", `hooks: { onBreaker(ctx, reason) { writeFileSync(${JSON.stringify(marker)}, String(reason)); } }`);
+    await crashDuringIteration(p, async (q) => {
+      await q.git('config', 'nyitl.probe', 'tampered');
+    });
+    assert.equal((await resume(p)).exitCode, 2);
+    assert.equal(await readFile(marker, 'utf8'), 'tamper');
+  } finally {
+    await p.cleanup();
+  }
+  const q = await project({ budget: { max_iterations: 1 }, scenario: { iterations: [[{ write: 'src/value.txt', content: 'no' }]] } });
+  try {
+    await extendConfig(q, '', "hooks: { onBreaker() { throw new Error('boom'); } }");
+    const lines = /** @type {string[]} */ ([]);
+    assert.equal((await runGoal({ cwd: q.dir, log: (l) => lines.push(l) })).exitCode, 2);
+    const receipt = JSON.parse(await readFile(join(store(q).paths.receipts('SPEC-001'), '0001.json'), 'utf8'));
+    assert.ok(receipt.warnings.includes('hook onBreaker failed: boom'), receipt.warnings.join('; '));
+    assert.ok(lines.some((l) => /onBreaker failed: boom/.test(l)));
+  } finally {
+    await q.cleanup();
+    await rm(probeDir, { recursive: true, force: true });
+  }
+});
+
+test('a run of another goal first replays a verdict that crashed after its commit', async () => {
+  const p = await makeProject({
+    specs: [specText({ id: 'SPEC-001', status: 'built', allow: ['src/one/**'] }), specText({ id: 'SPEC-002', allow: ['src/**'], verifyTest: OK })],
+    goal: { id: 'GOAL-test', specs: ['SPEC-001'] },
+    files: { 'specs/GOAL-2.json': `${JSON.stringify({ id: 'GOAL-2', specs: ['SPEC-002'] })}\n` },
+    scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] },
+  });
+  try {
+    const s = await stateFor(p, 'awaiting-verification', { status: 'built' }, { currentSpec: null });
+    const config = await loadConfig(p.dir);
+    const crashing = { ...store(p), writeVerificationReceipt: async () => { throw new Error('crash after the commit'); } };
+    await assert.rejects(recordVerdict({
+      repo: p.dir, store: crashing, config, state: s, index: await loadSpecIndex(p.dir, 'specs'), goal: await loadGoal(p.dir, 'specs/GOAL.json'),
+      specId: 'SPEC-001', verdict: 'pass', note: '', by: 'Test User <test@example.com>',
+    }), /crash after the commit/);
+    const r = await runGoal({ cwd: p.dir, goalPath: 'specs/GOAL-2.json', log: () => {} });
+    assert.equal(r.exitCode, 4, r.message);
+    assert.ok(existsSync(join(store(p).paths.receipts('SPEC-001'), 'verification-1.json')), 'the verdict was replayed');
+    assert.equal((await readState(p)).goalId, 'GOAL-2');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('an absolute --goal through a symlink resolves inside the repository; one outside is refused', async () => {
+  const p = await project({ scenario: { iterations: [[]] } });
+  const outside = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-link-')));
+  try {
+    const link = join(outside, 'repo');
+    await symlink(p.dir, link);
+    const via = await runGoal({ cwd: p.dir, goalPath: join(link, 'specs', 'GOAL.json'), dryRun: true });
+    assert.equal(via.exitCode, 0, via.message);
+    assert.match(via.message, /^goal GOAL-test \(specs\/GOAL\.json\)/);
+    await writeFile(join(outside, 'GOAL.json'), await p.read('specs/GOAL.json'));
+    const out = await runGoal({ cwd: p.dir, goalPath: join(outside, 'GOAL.json'), dryRun: true });
+    assert.equal(out.exitCode, 1);
+    assert.match(out.message, /inside the repository/);
+  } finally {
+    await p.cleanup();
+    await rm(outside, { recursive: true, force: true });
   }
 });

@@ -455,7 +455,7 @@ test('a pending verdict on another branch is refused without touching that branc
     assert.equal(existsSync(store.paths.lock), false, 'the lock is released');
     const run = await runGoal({ cwd: p.dir, log: () => {} });
     assert.equal(run.exitCode, 1);
-    assert.match(run.message, /runs on main: switch/);
+    assert.match(run.message, /interrupted on main: switch back to main/, 'run reconciles the pending verdict first, through the shared startup');
     assert.equal(await headSha(p.dir), elsewhere, 'run does not reset the branch either');
   } finally {
     await p.cleanup();

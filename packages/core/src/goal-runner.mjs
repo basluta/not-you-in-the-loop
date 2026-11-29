@@ -1,9 +1,9 @@
 // The goal runner (design §5.8): validates before writing anything, takes the
 // lock, runs the goal's specs in dependency order, closes each passing spec
 // and stops awaiting human verification.
-import { relative, resolve, sep } from 'node:path';
+import { relative, resolve, sep, join, dirname, basename, isAbsolute } from 'node:path';
 import { realpath } from 'node:fs/promises';
-import { loadConfig, resolveSpecBudget, resolveGoalBudget, ConfigError } from './config.mjs';
+import { loadConfig, resolveSpecBudget, resolveGoalBudget, ConfigError, CONFIG_FILE } from './config.mjs';
 import { loadSpecIndex, loadGoal, validateGraph, topoOrder, nextRunnable, goalStatusFromSpecs, explainBlocked, GraphError } from './spec-index.mjs';
 import { SpecParseError } from './spec-parser.mjs';
 import { createStore, newState, newSpecState, LockHeldError, isPidAlive } from './state-store.mjs';
@@ -13,7 +13,7 @@ import { runIteration } from './loop-engine.mjs';
 import { createPauseController } from './pause.mjs';
 import { preflightCommitMsg, closureMessageFor, closeSpec, reconcileClosing } from './closure.mjs';
 import { checkTamper } from './tamper.mjs';
-import { runScopeGate } from './gates/scope.mjs';
+import { runScopeGate, restorePaths } from './gates/scope.mjs';
 import { sharedStartup } from './startup.mjs';
 import { VerifyRefusal } from './verification.mjs';
 
@@ -47,9 +47,14 @@ const failure = (message) => ({ exitCode: 1, message });
  */
 async function goalPathOf(repo, cwd, goalPath, config) {
   if (!goalPath) return `${config.paths.specs}/GOAL.json`;
-  // git reports the repository with symlinks resolved; resolve cwd the same way.
+  // git reports the repository with symlinks resolved; resolve cwd and the goal
+  // itself the same way, so an absolute path through a symlink still lands inside.
   const realCwd = await realpath(cwd).catch(() => cwd);
-  return relative(repo, resolve(realCwd, goalPath)).split(sep).join('/');
+  const abs = resolve(realCwd, goalPath);
+  const real = await realpath(abs).catch(async () => join(await realpath(dirname(abs)).catch(() => dirname(abs)), basename(abs)));
+  const rel = relative(repo, real).split(sep).join('/');
+  if (rel === '' || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) throw new GraphError(`the goal file ${goalPath} must be inside the repository`);
+  return rel;
 }
 
 /**
@@ -194,6 +199,23 @@ export function updateStall(specState, { postScopeTree, preIterTree, signature }
 }
 
 /**
+ * Calls `onBreaker`; an exception is returned as a warning, never thrown.
+ * @param {ResolvedConfig} config
+ * @param {State} state
+ * @param {BreakerReason} reason
+ * @returns {Promise<string|null>}
+ */
+async function callOnBreaker(config, state, reason) {
+  if (!config.hooks.onBreaker) return null;
+  try {
+    await config.hooks.onBreaker({ spec: state.currentSpec, state }, reason);
+    return null;
+  } catch (e) {
+    return `hook onBreaker failed: ${e instanceof Error ? e.message : String(e)}`;
+  }
+}
+
+/**
  * The end-of-run status and exit code when nothing is runnable.
  * @param {Map<string, IndexedSpec>} index
  * @param {Goal} goal
@@ -224,21 +246,26 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
     state.status = status;
     await store.writeState(state);
   };
+  /** Specs whose closure message passed commit-msg in this run. @type {Set<string>} */
+  const preflighted = new Set();
   /**
-   * Persists the breaker, calls onBreaker (an exception is only logged) and
-   * stops the run with exit 2.
+   * Persists the breaker, calls onBreaker and stops the run with exit 2. A hook
+   * exception is logged, and recorded in the receipt of the iteration that
+   * tripped the breaker, when there is one.
    * @param {BreakerReason} reason
    * @param {string} detail
+   * @param {import('./types.mjs').Receipt|null} [receipt]
    * @returns {Promise<RunResult>}
    */
-  const tripBreaker = async (reason, detail) => {
+  const tripBreaker = async (reason, detail, receipt = null) => {
     state.breakerReason = reason;
     await setStatus('breaker');
-    if (config.hooks.onBreaker) {
-      try {
-        await config.hooks.onBreaker({ spec: state.currentSpec, state }, reason);
-      } catch (e) {
-        log(`warning: hook onBreaker failed: ${e instanceof Error ? e.message : String(e)}`);
+    const hookFailed = await callOnBreaker(config, state, reason);
+    if (hookFailed) {
+      log(`warning: ${hookFailed}`);
+      if (receipt) {
+        receipt.warnings.push(hookFailed);
+        await store.writeReceipt(receipt);
       }
     }
     const next = reason === 'tamper' ? 'inspect the repository, then run nyitl resume --ack-tamper' : 'raise the budget or fix the cause, then run nyitl resume';
@@ -303,6 +330,17 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
         const goalOver = checkGoalBudget(state, goalBudget);
         if (goalOver) return await tripBreaker(goalOver, 'the goal budget is spent');
       }
+      // commit-msg must accept the closure message before tokens are spent: a
+      // spec promoted during a pause, or edited after a failed closure, was
+      // never checked by nyitl run.
+      if (!preflighted.has(specId)) {
+        const pre = await preflightCommitMsg({ repo, message: closureMessageFor({ config, spec, specState }) });
+        if (!pre.ok) {
+          await setStatus('failed');
+          return failure(`preflight ${specId}: commit-msg rejects the closure message\n${pre.output.trim()}`);
+        }
+        preflighted.add(specId);
+      }
       const adapterName = opts.adapter ?? config.builder.adapter;
       const adapterOptions = adapterName === config.builder.adapter ? config.builder.options : {};
       const r = await runIteration({
@@ -316,7 +354,7 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
       log(`${specId} iteration ${iteration}: ${r.verdict}`);
       if (r.usage.tokens === null || r.usage.costUsd === null) log(`warning: usage unknown for ${specId} iteration ${iteration}; budgets cannot count it`);
 
-      if (r.verdict === 'breaker') return await tripBreaker('tamper', r.receipt.warnings.join('; '));
+      if (r.verdict === 'breaker') return await tripBreaker('tamper', r.receipt.warnings.join('; '), r.receipt);
       if (r.verdict === 'paused') {
         await setStatus('paused');
         return { exitCode: 3, message: `paused during ${specId} iteration ${iteration}; continue with nyitl resume` };
@@ -340,10 +378,10 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
       updateStall(specState, { postScopeTree: r.postScopeTree, preIterTree: r.preIterTree, signature: r.receipt.failureSignature });
       await store.writeState(state);
       const specOver = checkSpecBudget(specState, budget);
-      if (specOver) return await tripBreaker(specOver, `the ${specId} budget for round ${specState.round} is spent`);
+      if (specOver) return await tripBreaker(specOver, `the ${specId} budget for round ${specState.round} is spent`, r.receipt);
       const goalOver = checkGoalBudget(state, goalBudget);
-      if (goalOver) return await tripBreaker(goalOver, 'the goal budget is spent');
-      if (specState.stallCount >= budget.stall_limit) return await tripBreaker('stall', `${specState.stallCount} iterations without progress`);
+      if (goalOver) return await tripBreaker(goalOver, 'the goal budget is spent', r.receipt);
+      if (specState.stallCount >= budget.stall_limit) return await tripBreaker('stall', `${specState.stallCount} iterations without progress`, r.receipt);
     }
   } catch (e) {
     state.status = 'failed';
@@ -464,10 +502,14 @@ export async function runGoal(opts) {
     }
     return null;
   };
-  const refused = await refusal(existing);
-  if (refused) return failure(refused);
+  // An interrupted verdict is reconciled by the shared startup before anything
+  // else (design §5.7): it may leave a spec edit behind, or finish the goal, so
+  // the refusals and the clean tree are checked after it.
+  if (!existing?.verifying) {
+    const refused = await refusal(existing);
+    if (refused) return failure(refused);
+  }
   const cleanMessage = 'the working tree must be clean before nyitl run: commit or stash your changes';
-  // An interrupted verdict may leave a spec edit behind: the shared startup reconciles it first.
   if (!existing?.verifying && !(await isClean(repo))) return failure(cleanMessage);
 
   /** @type {Awaited<ReturnType<typeof sharedStartup>>} */
@@ -619,12 +661,45 @@ async function manualCheckpoint(repo, specId) {
 }
 
 /**
+ * Before a crash recovery reads anything from the working tree: puts back the
+ * harness files the builder could have edited during the crashed iteration,
+ * as they were before it (`preIterHead`). The config goes first, since loading
+ * it runs it; then the goal and the specs, which decide what Scope allows.
+ * Nothing is touched when no builder ran (no snapshot) or a closure, harness
+ * work, was in progress.
+ * @param {string} repo
+ * @param {Store} store
+ * @param {State} state
+ * @returns {Promise<import('./types.mjs').Violation[]>} what was restored, as global-deny violations
+ */
+async function restoreHarnessBeforeRecovery(repo, store, state) {
+  if (state.closing) return [];
+  const snapshot = await store.readActiveIteration();
+  if (!snapshot) return [];
+  const trusted = snapshot.preIterHead;
+  /** @param {string[]} paths */
+  const restore = async (paths) => {
+    const tracked = await git(repo, ['diff', '--name-only', '-z', trusted, '--', ...paths]);
+    const untracked = await git(repo, ['ls-files', '--others', '--exclude-standard', '-z', '--', ...paths]);
+    const changed = [...new Set(`${tracked.stdout}\0${untracked.stdout}`.split('\0').filter(Boolean))].sort();
+    await restorePaths(repo, changed, { source: trusted });
+    return changed;
+  };
+  const restored = await restore([CONFIG_FILE]);
+  const config = await loadConfig(repo);
+  restored.push(...(await restore([state.runOptions.goalPath, config.paths.specs])));
+  return restored.map((path) => ({ path, rule: /** @type {const} */ ('global-deny') }));
+}
+
+/**
  * Crash recovery (`running`): closing first, then the persisted iteration is
  * checked like a finished builder run (tamper, Scope, a `wip [crash]` checkpoint).
- * @param {{repo: string, store: Store, config: ResolvedConfig, goalPath: string, state: State, index: Map<string, IndexedSpec>, log: (line: string) => void}} args
+ * `restored` are the harness files already put back before loading.
+ * @param {{repo: string, store: Store, config: ResolvedConfig, goalPath: string, state: State, index: Map<string, IndexedSpec>,
+ *   log: (line: string) => void, restored?: import('./types.mjs').Violation[]}} args
  * @returns {Promise<{breakerReasons: string[]}>}
  */
-async function recoverCrash({ repo, store, config, goalPath, state, index, log }) {
+async function recoverCrash({ repo, store, config, goalPath, state, index, log, restored = [] }) {
   const closing = await reconcileClosing({ repo, store, config, state });
   if (closing !== 'none') {
     log(`recovered an interrupted closure: ${closing}`);
@@ -642,18 +717,20 @@ async function recoverCrash({ repo, store, config, goalPath, state, index, log }
   };
   const snapshot = await store.readActiveIteration();
   /** @type {import('./types.mjs').Violation[]} */
-  let extra = [];
+  let extra = [...restored];
   if (snapshot) {
     const tamper = await checkTamper({ repo, store, config, snapshot, ignoreLock: true });
     if (tamper.breaker) return { breakerReasons: tamper.reasons };
-    extra = tamper.violations;
+    extra = [...extra, ...tamper.violations];
     countUpTo(snapshot.iteration);
   }
-  if (spec && (!(await isClean(repo)) || extra.length)) {
+  // The temp-index diff, not `git status`, decides: it sees case-only renames
+  // that a case-insensitive `git status` reports as clean.
+  const diff = spec ? await tempIndexDiff(repo, store.paths.tmp) : null;
+  if (spec && diff && (diff.files.length || diff.removedSpecial.length || extra.length)) {
     // Leftovers with no snapshot become a new iteration: a finished one keeps its ref.
     if (!snapshot) countUpTo(specState.iterations + 1);
     const iteration = specState.iterations;
-    const diff = await tempIndexDiff(repo, store.paths.tmp);
     const special = diff.removedSpecial.map((p) => ({ path: p, rule: /** @type {const} */ ('special-file') }));
     const scope = await runScopeGate({ repo, store, spec, config, goalPath, changedFiles: diff.files, extraViolations: [...extra, ...special] });
     if (scope.violations.length) log(`crash recovery restored: ${scope.violations.map((v) => `${v.path ?? '(repository)'} [${v.rule}]`).join(', ')}`);
@@ -698,10 +775,18 @@ export async function resumeGoal(opts) {
   // Checked before the lock too, so a refusal writes nothing.
   const refused = notResumable(before);
   if (refused) return failure(refused);
+  // A live runner is reported as such, and nothing is touched under it.
+  const live = await store.readLock();
+  if (live && isPidAlive(live.pid)) return userError(new LockHeldError(live.pid));
 
+  /** @type {import('./types.mjs').Violation[]} */
+  let restored = [];
   /** @type {Awaited<ReturnType<typeof loadProject>>} */
   let project;
   try {
+    // After a crash the tree holds untrusted builder work: the config, goal and
+    // specs it may have edited go back before any of them is loaded.
+    if (before.status === 'running') restored = await restoreHarnessBeforeRecovery(repo, store, before);
     project = await loadProject(repo, repo, before.runOptions.goalPath);
   } catch (e) {
     return userError(e);
@@ -748,13 +833,15 @@ export async function resumeGoal(opts) {
     let manualChanges = [];
     const specId = state.currentSpec;
     if (state.status === 'running') {
-      const recovered = await recoverCrash({ repo, store, config, goalPath, state, index, log });
+      const recovered = await recoverCrash({ repo, store, config, goalPath, state, index, log, restored });
       if (recovered.breakerReasons.length) {
         state.breakerReason = 'tamper';
         state.status = 'breaker';
         await store.writeState(state);
         // Stored as a breaker, the snapshot is spent: a later recovery would compare a newer state with it.
         await store.clearActiveIteration();
+        const hookFailed = await callOnBreaker(config, state, 'tamper');
+        if (hookFailed) log(`warning: ${hookFailed}`);
         return { exitCode: 2, message: `tamper detected while recovering from a crash: ${recovered.breakerReasons.join(', ')}; inspect the repository, then run nyitl resume --ack-tamper` };
       }
     } else {
