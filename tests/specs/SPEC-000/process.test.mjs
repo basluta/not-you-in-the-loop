@@ -69,9 +69,9 @@ test('keeps only bounded tails of huge output', async () => {
     const err = await runProcess([node, '-e', "process.stderr.write('e'.repeat(5 * 1024 * 1024 - 3) + 'END')"], { cwd });
     assert.equal(err.stderrTail.length, 65536);
     assert.ok(err.stderrTail.endsWith('eEND'));
-    const small = await runProcess([node, '-e', "process.stdout.write('x'.repeat(100)); process.stderr.write('y'.repeat(100))"], { cwd, tailBytes: 10 });
-    assert.equal(small.stdoutTail, 'x'.repeat(10));
-    assert.equal(small.stderrTail, 'y'.repeat(10));
+    const small = await runProcess([node, '-e', "process.stdout.write('x'.repeat(97) + 'END'); process.stderr.write('y'.repeat(97) + 'END')"], { cwd, tailBytes: 10 });
+    assert.equal(small.stdoutTail, `${'x'.repeat(7)}END`);
+    assert.equal(small.stderrTail, `${'y'.repeat(7)}END`);
   });
 });
 

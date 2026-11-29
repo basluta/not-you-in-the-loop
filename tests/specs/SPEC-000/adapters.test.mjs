@@ -155,7 +155,8 @@ test('a JSON envelope larger than 64 KiB still yields usage and resultText', asy
     assert.equal(r.exitCode, 0);
     assert.deepEqual(r.usage, { inputTokens: 5, outputTokens: 6, cacheTokens: 7, costUsd: null });
     assert.equal(r.resultText, `${big}END`);
-    assert.ok(r.stdoutTail.length <= 65536);
+    assert.equal(r.stdoutTail.length, 65536);
+    assert.ok(r.stdoutTail.endsWith('END","usage":{"input_tokens":5,"output_tokens":6,"cache_read_tokens":7}}}\n'));
     assert.deepEqual(await readdir(join(cwd, '.nyitl', 'tmp')), []);
   });
 });
@@ -224,7 +225,7 @@ test('usage ignores negative numbers and odd usage lines are kept as output', as
   await inTempDir(async (cwd) => {
     /** @param {string} out */
     const run = (out) => getAdapter('command', { argv: [node, '-e', `process.stdout.write(${JSON.stringify(out)})`] }).run(input(cwd, ''));
-    for (const odd of ['{"nyitlUsage":1}', '{"nyitlUsage":[3]}', '{"nyitlUsage":{"inputTokens":3}', 'nyitlUsage: 3']) {
+    for (const odd of ['{"nyitlUsage":1}', '{"nyitlUsage":null}', '{"nyitlUsage":[3]}', '{"nyitlUsage":{"inputTokens":3}', 'nyitlUsage: 3']) {
       const r = await run(`work\n${odd}\n`);
       assert.deepEqual(r.usage, emptyUsage(), odd);
       assert.equal(r.resultText, `work\n${odd}\n`, odd);
@@ -235,6 +236,11 @@ test('usage ignores negative numbers and odd usage lines are kept as output', as
     const badFields = await run('work\n{"nyitlUsage":{"inputTokens":"lots","outputTokens":4}}\n');
     assert.deepEqual(badFields.usage, { inputTokens: null, outputTokens: 4, cacheTokens: null, costUsd: null });
     assert.equal(badFields.resultText, 'work\n', 'a usage line with odd fields is still the usage line');
+    for (const unknown of ['{"nyitlUsage":{}}', '{"nyitlUsage":{"inputTokens":"lots"}}']) {
+      const r = await run(`work\n${unknown}\n`);
+      assert.deepEqual(r.usage, emptyUsage(), unknown);
+      assert.equal(r.resultText, 'work\n', `${unknown} is a usage line reporting nothing`);
+    }
   });
 });
 
@@ -252,6 +258,7 @@ test('codex usage comes only from usage fields; the last completed message wins'
     console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'an earlier message' } }));
     console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'got:' + s + ':' + process.argv.slice(2).join(' ') } }));
     console.log(JSON.stringify({ type: 'item.started', item: { type: 'agent_message', text: '' } }));
+    console.log(JSON.stringify({ type: 'item.completed', item: { type: 'reasoning', text: 'not a final message' } }));
   });`;
   await withFakeBinary('codex', codexScript, async (cwd) => {
     const r = await getAdapter('codex', { model: 'gpt-x' }).run(input(cwd, 'the prompt'));
