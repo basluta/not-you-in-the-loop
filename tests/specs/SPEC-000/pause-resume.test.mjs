@@ -647,6 +647,23 @@ test('other breakers reset stallCount, re-read budgets and keep the human spec e
   }
 });
 
+test('resume refuses while a git merge is in progress, before any manual checkpoint', async () => {
+  const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
+  try {
+    await stateFor(p, 'paused');
+    const head = await headSha(p.dir);
+    await writeFile(join(p.dir, '.git', 'MERGE_HEAD'), `${head}\n`);
+    await p.write('src/human.txt', 'a pause-time edit\n');
+    const r = await resume(p);
+    assert.equal(r.exitCode, 1, r.message);
+    assert.match(r.message, /git operation is in progress \(MERGE_HEAD\)/);
+    assert.equal(await headSha(p.dir), head, 'no checkpoint concluded the merge');
+    assert.equal(existsSync(join(p.dir, '.git', 'MERGE_HEAD')), true);
+  } finally {
+    await p.cleanup();
+  }
+});
+
 test('resume deletes a stale control.json instead of pausing again', async () => {
   const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
   try {

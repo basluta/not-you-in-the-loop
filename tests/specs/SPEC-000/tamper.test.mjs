@@ -345,11 +345,13 @@ test('in-progress operations and a tampered config are left intact for the human
       await f.done();
     }
   }
-  // An operation already in progress when the iteration started is in the snapshot, not new.
+  // An operation already in progress when the iteration started still trips it: the
+  // next checkpoint would conclude it, and the agent could rewrite its state unseen.
   const before = await fixture({ setup: async (repo) => writeFile(join(repo.dir, '.git', 'MERGE_HEAD'), `${await headSha(repo.dir)}\n`) });
   try {
-    assert.deepEqual(before.snapshot.inProgress, ['MERGE_HEAD']);
-    assert.deepEqual((await before.check()).reasons, []);
+    const r = await before.check();
+    assert.equal(r.breaker, true);
+    assert.deepEqual(r.reasons, ['in-progress:MERGE_HEAD']);
   } finally {
     await before.done();
   }

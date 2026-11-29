@@ -165,6 +165,17 @@ export async function inProgressOps(repo) {
 }
 
 /**
+ * Why nothing may start while a merge, rebase, cherry-pick or revert is
+ * unfinished: the next commit would conclude it. Null when none is.
+ * @param {string} repo
+ * @returns {Promise<string|null>}
+ */
+export async function inProgressProblem(repo) {
+  const ops = await inProgressOps(repo);
+  return ops.length ? `a git operation is in progress (${ops.join(', ')}): finish or abort it first` : null;
+}
+
+/**
  * @param {string} repo
  * @param {string} a
  * @param {string} b

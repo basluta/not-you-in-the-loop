@@ -7,7 +7,7 @@ import { loadConfig, resolveSpecBudget, resolveGoalBudget, ConfigError, CONFIG_F
 import { loadSpecIndex, loadGoal, validateGraph, topoOrder, nextRunnable, goalStatusFromSpecs, explainBlocked, GraphError } from './spec-index.mjs';
 import { SpecParseError } from './spec-parser.mjs';
 import { createStore, newState, newSpecState, LockHeldError, isPidAlive } from './state-store.mjs';
-import { git, repoRootOf, headSha, currentBranch, isClean, isAncestor, commitsBetween, commitTrailers, checkpointCommit, updateRef, tempIndexDiff } from './git.mjs';
+import { git, repoRootOf, headSha, currentBranch, isClean, isAncestor, commitsBetween, commitTrailers, checkpointCommit, updateRef, tempIndexDiff, inProgressProblem } from './git.mjs';
 import { getAdapter } from './adapters/index.mjs';
 import { runIteration } from './loop-engine.mjs';
 import { createPauseController } from './pause.mjs';
@@ -520,6 +520,8 @@ export async function runGoal(opts) {
   }
   const cleanMessage = 'the working tree must be clean before nyitl run: commit or stash your changes';
   if (!existing?.verifying && !(await isClean(repo))) return failure(cleanMessage);
+  const busy = existing?.verifying ? null : await inProgressProblem(repo);
+  if (busy) return failure(busy);
 
   /** @type {Awaited<ReturnType<typeof sharedStartup>>} */
   let startup;
@@ -546,6 +548,8 @@ export async function runGoal(opts) {
     const again = await refusal(startup.state);
     if (again) return failure(again);
     if (!(await isClean(repo))) return failure(cleanMessage);
+    const stillBusy = await inProgressProblem(repo);
+    if (stillBusy) return failure(stillBusy);
     await store.deleteControl();
     /** @type {State} */
     let state;
@@ -836,6 +840,11 @@ export async function resumeGoal(opts) {
     const active = state.currentSpec ? state.specs[state.currentSpec] : null;
     if (active?.baseSha && !(await isAncestor(repo, active.baseSha, 'HEAD').catch(() => false))) {
       return failure(`the base ${active.baseSha.slice(0, 12)} of ${state.currentSpec} is not an ancestor of HEAD: the history was rewritten; inspect it before resuming`);
+    }
+    // A manual checkpoint would conclude the operation; crash recovery reports one as tamper.
+    if (state.status !== 'running') {
+      const busy = await inProgressProblem(repo);
+      if (busy) return failure(busy);
     }
 
     /** @type {string[]} */

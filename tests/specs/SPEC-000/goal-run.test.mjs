@@ -400,6 +400,21 @@ test('iteration counters come only from this spec, inside its current range', as
   }
 });
 
+test('run refuses while a git merge is in progress, even on a clean tree', async () => {
+  const p = await project();
+  try {
+    // An unfinished `git merge --no-commit` whose changes are already in HEAD leaves only this file.
+    await writeFile(join(p.dir, '.git', 'MERGE_HEAD'), `${await headSha(p.dir)}\n`);
+    const r = await run(p);
+    assert.equal(r.exitCode, 1, r.message);
+    assert.match(r.message, /git operation is in progress \(MERGE_HEAD\): finish or abort it/);
+    assert.equal(existsSync(join(p.dir, '.nyitl', 'state.json')), false);
+    assert.equal(await p.git('branch', '--list', 'nyitl/*'), '');
+  } finally {
+    await p.cleanup();
+  }
+});
+
 test('a goal with nothing runnable ends idle with exit 0 and says why', async () => {
   for (const specs of [
     [specText({ id: 'SPEC-001', status: 'draft', allow: ['src/**'] })],

@@ -284,6 +284,7 @@ There is no conversation history.
 - the run lock is held;
 - the current branch is `state.branch`;
 - the tree is clean;
+- no merge, rebase, cherry-pick or revert is in progress: `run` and `resume` refuse to start with one (crash recovery reports it as tamper), since their next commit would conclude it;
 - the real index matches `HEAD` (`git reset -q`).
 
 1. **Pause check.**
@@ -417,7 +418,7 @@ This is the end of every sprint. Only a human gives a verdict; the harness recor
 - The lock is held. `verify` therefore never runs while `run` or `resume` is active, and an agent inside a run cannot call it.
 - `state.json` exists, the current branch is `state.branch`, and the goal status is `idle`, `awaiting-verification` or `done`. With `running`, `paused`, `breaker` or `failed`, `verify` refuses and points to `nyitl resume`.
 - Git has an author identity (`git var GIT_AUTHOR_IDENT`). It becomes `Nyitl-Verified-By`.
-- After the shared startup, the tree is clean: no tracked changes and no untracked non-ignored files. A verdict always applies to committed work.
+- After the shared startup, the tree is clean: no tracked changes and no untracked non-ignored files. A verdict always applies to committed work. No merge, rebase, cherry-pick or revert is in progress, since the verdict commit would conclude it.
 
 **Candidates.** Goal specs whose status is `built` and whose dependencies are all `done`, in topological order. Eligibility is re-evaluated after every verdict:
 - a `pass` can unlock `built` dependents in the same session;
@@ -752,7 +753,7 @@ Each test creates a temporary git repo and uses the `command` adapter with a sce
   - receipts of consecutive rounds never overwrite each other;
   - eligibility is re-evaluated after each verdict; `verify <spec-id>` refusals;
   - a spec with a dependency not yet `done` is not offered;
-  - refused without a TTY, while a run holds the lock, while the goal is `paused`, `breaker`, `running` or `failed`, without a git identity, on a dirty tree or on the wrong branch;
+  - refused without a TTY, while a run holds the lock, while the goal is `paused`, `breaker`, `running` or `failed`, without a git identity, on a dirty tree, with a git operation in progress or on the wrong branch;
   - the verdict commit message: header truncation, note wrapping, no body for a bare `pass`;
   - a hook that rejects the verdict commit restores `preVerifyHead`;
   - a simulated crash before the commit (with a dirty tree and an untracked human file, which survives) and after it (replay is idempotent) is reconciled through `verifying`;

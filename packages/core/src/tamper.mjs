@@ -277,9 +277,9 @@ export async function checkTamper({ repo, store, config, snapshot, ignoreLock = 
   const violations = [];
 
   // 1. Read everything first.
-  for (const op of await inProgressOps(repo)) {
-    if (!snapshot.inProgress.includes(op)) reasons.push(`in-progress:${op}`);
-  }
+  // Any operation counts, even one recorded in the snapshot: run, resume and
+  // verify refuse to start with one, so it can only come from the agent.
+  for (const op of await inProgressOps(repo)) reasons.push(`in-progress:${op}`);
   const branch = (await currentBranch(repo)) ?? '';
   const branchMoved = branch !== snapshot.branch;
   if (branchMoved) reasons.push('branch');

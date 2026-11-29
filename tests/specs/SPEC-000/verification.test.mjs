@@ -328,6 +328,10 @@ test('preconditions refuse: no TTY, interrupted goal states, missing identity, d
     await rm(store.paths.state);
     await assert.rejects(check(p, store), refusal(/nyitl run/));
   }));
+  await t.test('a git operation in progress', () => withProject(async ({ p, store }) => {
+    await writeFile(join(p.dir, '.git', 'CHERRY_PICK_HEAD'), `${await headSha(p.dir)}\n`);
+    await assert.rejects(check(p, store), refusal(/git operation is in progress \(CHERRY_PICK_HEAD\)/));
+  }));
   await t.test('missing identity', () => withProject(async ({ p, store }) => {
     await p.git('config', '--unset', 'user.name');
     await p.git('config', '--unset', 'user.email');
