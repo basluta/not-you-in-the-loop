@@ -52,10 +52,10 @@ export async function checkVerifyPreconditions({ repo, store, state, isTTY }) {
   if (INTERRUPTED.includes(state.status)) throw new VerifyRefusal(`the goal ${state.goalId} is ${state.status}: finish the run with nyitl resume first`);
   const by = await authorIdent(repo);
   if (!by) throw new VerifyRefusal('git has no author identity: set user.name and user.email (the verdict records it as Nyitl-Verified-By)');
-  if (!(await isClean(repo))) throw new VerifyRefusal('the working tree must be clean, since a verdict applies to committed work: commit or stash your changes first');
-  // The verdict commit would conclude it.
+  // Before the clean tree: an unfinished merge is dirty too, and the verdict commit would conclude it.
   const busy = await inProgressProblem(repo);
   if (busy) throw new VerifyRefusal(busy);
+  if (!(await isClean(repo))) throw new VerifyRefusal('the working tree must be clean, since a verdict applies to committed work: commit or stash your changes first');
   return { by };
 }
 
@@ -190,9 +190,9 @@ export async function recordVerdict({ repo, store, config, state, index, goal, s
   const retry = note.trim() ? `\nYour note, to retry without retyping it:\n${note}` : '';
   if (state.verifying) throw new VerifyRefusal(`a verdict on ${state.verifying.spec} is still pending: run nyitl verify again to reconcile it first${retry}`);
   if ((await currentBranch(repo)) !== state.branch) throw new VerifyRefusal(`the goal ${state.goalId} runs on ${state.branch}: switch back to it before recording a verdict${retry}`);
-  if (!(await isClean(repo))) throw new VerifyRefusal(`the working tree changed while you were checking: commit or stash those changes, then record the verdict again${retry}`);
   const busy = await inProgressProblem(repo);
   if (busy) throw new VerifyRefusal(`${busy}${retry}`);
+  if (!(await isClean(repo))) throw new VerifyRefusal(`the working tree changed while you were checking: commit or stash those changes, then record the verdict again${retry}`);
   const spec = /** @type {IndexedSpec} */ (index.get(specId));
   const round = state.specs[specId]?.round ?? 1;
   const reopened = verdict === 'fail' ? dependentsOf(index, goal, specId).filter((id) => index.get(id)?.parsed.frontmatter.status === 'built') : [];

@@ -133,6 +133,25 @@ test('the verdict commit: scoped header, config trailers only, the note wrapped 
   }
 });
 
+test('a git operation started while the human was checking stops the verdict and gives the note back', async () => {
+  const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
+  try {
+    const head = await headSha(p.dir);
+    await writeFile(join(p.dir, '.git', 'REVERT_HEAD'), `${head}\n`);
+    await p.write('src/reverted.txt', 'reverted\n');
+    await p.git('add', 'src/reverted.txt');
+    await assert.rejects(
+      recordVerdict({ ...(await context(p, store)), specId: 'SPEC-001', verdict: 'fail', note: 'the page is blank', by: BY }),
+      refusal(/git operation is in progress \(REVERT_HEAD\)[\s\S]*Your note, to retry without retyping it:\nthe page is blank/),
+    );
+    assert.equal(await headSha(p.dir), head);
+    assert.equal((await readState(store)).verifying, null);
+    assert.equal(existsSync(join(p.dir, '.git', 'REVERT_HEAD')), true);
+  } finally {
+    await p.cleanup();
+  }
+});
+
 test('fail without a note is refused', async () => {
   const { p, store } = await verifyProject([{ id: 'SPEC-001', status: 'built' }]);
   try {
@@ -328,8 +347,11 @@ test('preconditions refuse: no TTY, interrupted goal states, missing identity, d
     await rm(store.paths.state);
     await assert.rejects(check(p, store), refusal(/nyitl run/));
   }));
-  await t.test('a git operation in progress', () => withProject(async ({ p, store }) => {
+  await t.test('a git operation in progress, also with its staged changes', () => withProject(async ({ p, store }) => {
     await writeFile(join(p.dir, '.git', 'CHERRY_PICK_HEAD'), `${await headSha(p.dir)}\n`);
+    await assert.rejects(check(p, store), refusal(/git operation is in progress \(CHERRY_PICK_HEAD\)/));
+    await p.write('src/picked.txt', 'picked\n');
+    await p.git('add', 'src/picked.txt');
     await assert.rejects(check(p, store), refusal(/git operation is in progress \(CHERRY_PICK_HEAD\)/));
   }));
   await t.test('missing identity', () => withProject(async ({ p, store }) => {

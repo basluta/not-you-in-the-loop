@@ -12,16 +12,21 @@ const FAKE = fileURLToPath(new URL('../../helpers/fake-builder.mjs', import.meta
 
 test('fake builder: steps, clamped iteration counter, prompt capture and usage line', async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-fake-')));
-  /** @type {number[]} */
-  const children = [];
+  const pidFile = join(dir, 'pids/child.pid');
+  /** Children not yet seen dead. @type {Set<number>} */
+  const live = new Set();
   /** The pid the last run wrote, removed so the next run must write its own. */
   const takeChild = async () => {
-    const file = join(dir, 'pids/child.pid');
-    const pid = Number((await readFile(file, 'utf8')).trim());
-    await rm(file);
+    const pid = Number((await readFile(pidFile, 'utf8')).trim());
+    await rm(pidFile);
     assert.ok(Number.isInteger(pid) && pid > 0, 'the pid file holds a pid');
-    children.push(pid);
+    live.add(pid);
     return pid;
+  };
+  /** @param {number} pid */
+  const assertGone = (pid) => {
+    assert.equal(isPidAlive(pid), false, 'the child shares the group, so runProcess ends it with the builder');
+    live.delete(pid);
   };
   try {
     const scenario = join(dir, 'scenario.json');
@@ -39,19 +44,20 @@ test('fake builder: steps, clamped iteration counter, prompt capture and usage l
     assert.equal(await readFile(join(dir, 'out/prompt.txt'), 'utf8'), 'the prompt');
     assert.deepEqual(JSON.parse(first.stdoutTail.trim()), { nyitlUsage: { inputTokens: 3 } });
     const second = await run();
+    const child = await takeChild();
     assert.equal(second.exitCode, 2);
     assert.equal(await readFile(join(dir, 'src/c.txt'), 'utf8'), 'one');
-    assert.equal(isPidAlive(await takeChild()), false, 'the child shares the group, so runProcess ends it with the builder');
+    assertGone(child);
     assert.equal(existsSync(join(dir, 'never.txt')), false);
     const third = await run();
+    const again = await takeChild();
     assert.equal(third.exitCode, 2, 'later iterations repeat the last one');
     assert.equal(await readFile(`${scenario}.count`, 'utf8'), '3');
-    const again = await takeChild();
-    assert.notEqual(again, children[0]);
-    assert.equal(isPidAlive(again), false, 'no child outlives the third run either');
+    assert.notEqual(again, child);
+    assertGone(again);
   } finally {
-    // A failed assertion must not leave a child behind.
-    for (const pid of children) {
+    // A failed assertion must not leave a child behind, nor signal a pid seen dead.
+    for (const pid of live) {
       try {
         process.kill(pid, 'SIGKILL');
       } catch {

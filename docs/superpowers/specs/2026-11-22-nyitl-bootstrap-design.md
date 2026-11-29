@@ -284,7 +284,7 @@ There is no conversation history.
 - the run lock is held;
 - the current branch is `state.branch`;
 - the tree is clean;
-- no merge, rebase, cherry-pick or revert is in progress: `run` and `resume` refuse to start with one (crash recovery reports it as tamper), since their next commit would conclude it;
+- no merge, rebase, cherry-pick or revert is in progress: `run` and `resume` refuse to start with one, since their next commit would conclude it and a closure rollback would reset it away. The one exception is `resume` after a crash mid-iteration, whose snapshot reports the operation as tamper;
 - the real index matches `HEAD` (`git reset -q`).
 
 1. **Pause check.**

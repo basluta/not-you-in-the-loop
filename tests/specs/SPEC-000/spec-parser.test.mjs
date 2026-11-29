@@ -27,7 +27,8 @@ test('classifies EARS forms using only text before SHALL', () => {
 });
 
 test('EARS keywords and SHALL are matched without case', () => {
-  const reqs = ['when a run starts, the system shall take the lock.', 'While paused, the system Shall keep the work.', 'if it crashes, then the system shall run Scope.', 'where a DB is set, the system shall check it.', 'the system shall warn if usage is null.'];
+  const reqs = ['when a run starts, the system shall take the lock.', 'While paused, the system Shall keep the work.', 'if it crashes, then the system shall run Scope.', 'where a DB is set, the system shall check it.', 'the system shall warn when usage is null.'];
+  // The last one reads `event` if the text after a lowercase `shall` were classified too.
   assert.deepEqual(parseSpec(specText({ requirements: reqs })).requirements.map((r) => r.kind), ['event', 'state', 'unwanted', 'optional', 'ubiquitous']);
 });
 

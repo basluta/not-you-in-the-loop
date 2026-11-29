@@ -518,10 +518,11 @@ export async function runGoal(opts) {
     const refused = await refusal(existing);
     if (refused) return failure(refused);
   }
+  // Before the clean tree: an unfinished merge is dirty too, and "commit" would conclude it.
+  const busy = await inProgressProblem(repo);
+  if (busy) return failure(busy);
   const cleanMessage = 'the working tree must be clean before nyitl run: commit or stash your changes';
   if (!existing?.verifying && !(await isClean(repo))) return failure(cleanMessage);
-  const busy = existing?.verifying ? null : await inProgressProblem(repo);
-  if (busy) return failure(busy);
 
   /** @type {Awaited<ReturnType<typeof sharedStartup>>} */
   let startup;
@@ -548,8 +549,6 @@ export async function runGoal(opts) {
     const again = await refusal(startup.state);
     if (again) return failure(again);
     if (!(await isClean(repo))) return failure(cleanMessage);
-    const stillBusy = await inProgressProblem(repo);
-    if (stillBusy) return failure(stillBusy);
     await store.deleteControl();
     /** @type {State} */
     let state;
@@ -841,11 +840,10 @@ export async function resumeGoal(opts) {
     if (active?.baseSha && !(await isAncestor(repo, active.baseSha, 'HEAD').catch(() => false))) {
       return failure(`the base ${active.baseSha.slice(0, 12)} of ${state.currentSpec} is not an ancestor of HEAD: the history was rewritten; inspect it before resuming`);
     }
-    // A manual checkpoint would conclude the operation; crash recovery reports one as tamper.
-    if (state.status !== 'running') {
-      const busy = await inProgressProblem(repo);
-      if (busy) return failure(busy);
-    }
+    // A manual checkpoint would conclude the operation and a closure rollback would
+    // reset it away. Only a crash mid-iteration has a snapshot that reports it as tamper.
+    const busy = await inProgressProblem(repo);
+    if (busy && !(state.status === 'running' && !state.closing && (await store.readActiveIteration()))) return failure(busy);
 
     /** @type {string[]} */
     let manualChanges = [];

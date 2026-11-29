@@ -664,6 +664,55 @@ test('resume refuses while a git merge is in progress, before any manual checkpo
   }
 });
 
+test('after a crash, resume refuses a git operation in progress unless the iteration snapshot can blame it', async () => {
+  const probeDir = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-probe-')));
+  const ran = join(probeDir, 'builder-ran');
+  const scenario = { iterations: [[{ write: ran, content: 'x' }, { write: 'src/value.txt', content: 'ok' }]] };
+  try {
+    // A crash during closure, before its commit: the rollback would reset the merge away.
+    const closing = await project({ scenario });
+    try {
+      await deadLock(closing);
+      const head = /** @type {string} */ (await headSha(closing.dir));
+      await stateFor(closing, 'running', { iterations: 1 }, { closing: { spec: 'SPEC-001', preCloseHead: head, iteration: 1 } });
+      await writeFile(join(closing.dir, '.git', 'MERGE_HEAD'), `${head}\n`);
+      const r = await resume(closing);
+      assert.equal(r.exitCode, 1, r.message);
+      assert.match(r.message, /git operation is in progress \(MERGE_HEAD\)/);
+      assert.equal(existsSync(join(closing.dir, '.git', 'MERGE_HEAD')), true, 'the merge is left for the human');
+      assert.notEqual((await readState(closing)).closing, null);
+    } finally {
+      await closing.cleanup();
+    }
+    // A crash between iterations: no snapshot, so the builder would run before anything noticed.
+    const between = await project({ scenario });
+    try {
+      await deadLock(between);
+      await stateFor(between, 'running', { iterations: 1 });
+      await writeFile(join(between.dir, '.git', 'MERGE_HEAD'), `${await headSha(between.dir)}\n`);
+      const r = await resume(between);
+      assert.equal(r.exitCode, 1, r.message);
+      assert.match(r.message, /git operation is in progress/);
+      assert.equal(existsSync(ran), false, 'the builder never ran');
+    } finally {
+      await between.cleanup();
+    }
+    // A crash mid-iteration, on a clean tree: the snapshot shows the agent left it, so it is tamper.
+    const mid = await project({ scenario });
+    try {
+      await crashDuringIteration(mid, async (q) => writeFile(join(q.dir, '.git', 'MERGE_HEAD'), `${await headSha(q.dir)}\n`));
+      const r = await resume(mid);
+      assert.equal(r.exitCode, 2, r.message);
+      assert.match(r.message, /in-progress:MERGE_HEAD/);
+      assert.equal(existsSync(ran), false, 'the builder never ran');
+    } finally {
+      await mid.cleanup();
+    }
+  } finally {
+    await rm(probeDir, { recursive: true, force: true });
+  }
+});
+
 test('resume deletes a stale control.json instead of pausing again', async () => {
   const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
   try {

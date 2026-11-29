@@ -410,6 +410,13 @@ test('run refuses while a git merge is in progress, even on a clean tree', async
     assert.match(r.message, /git operation is in progress \(MERGE_HEAD\): finish or abort it/);
     assert.equal(existsSync(join(p.dir, '.nyitl', 'state.json')), false);
     assert.equal(await p.git('branch', '--list', 'nyitl/*'), '');
+    // The usual merge leaves staged changes too: the advice is about the merge, not "commit or stash".
+    await p.write('src/merged.txt', 'from the other branch\n');
+    await p.git('add', 'src/merged.txt');
+    const dirty = await run(p);
+    assert.equal(dirty.exitCode, 1);
+    assert.match(dirty.message, /git operation is in progress \(MERGE_HEAD\)/);
+    assert.equal(existsSync(join(p.dir, '.nyitl', 'state.json')), false);
   } finally {
     await p.cleanup();
   }
