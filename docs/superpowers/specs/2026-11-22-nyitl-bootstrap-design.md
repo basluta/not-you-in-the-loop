@@ -514,7 +514,7 @@ When no spec is runnable, the runner stops, says why, and sets the goal state:
 | `done` | every goal spec is `done` | 0 |
 | `idle` | otherwise, e.g. drafts remain | 0 |
 
-**Lock.** `.nyitl/run.lock` (`{ pid, startedAt }`) is created with the `wx` flag. A lock whose PID is dead (`ESRCH`) is stale: it is taken over with a warning.
+**Lock.** `.nyitl/run.lock` (`{ pid, startedAt }`) is created exclusively and never appears empty: it is written to a temp file and hard-linked into place, or created with the `wx` flag where hard links are unsupported. A lock whose PID is dead (`ESRCH`) is stale: it is taken over with a warning, and concurrent takeovers are serialized so exactly one process wins.
 
 **`run` vs `resume`.**
 - `run` and `resume` begin with the shared startup of 5.7: lock, then reconciliation of any crashed verdict.

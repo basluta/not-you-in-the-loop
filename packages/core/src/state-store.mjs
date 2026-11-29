@@ -91,79 +91,103 @@ const receiptName = (iteration) => `${String(iteration).padStart(4, '0')}.json`;
 /** @typedef {{pid: number, startedAt: string, token?: string}} LockInfo */
 
 /**
- * The state of a lock file, with the text read. Lock files only ever appear
- * whole (createExclusive, writeFileAtomic), so unparsable content is corrupt.
- * I/O errors other than ENOENT propagate.
+ * The state of a lock file, with the text read. Without hard links a lock is
+ * created with `wx` and may still be empty for a moment (createExclusive), so
+ * unparsable content is read twice before it counts as corrupt. I/O errors
+ * other than ENOENT propagate.
  * @param {string} path
  * @returns {Promise<{state: 'missing'}|{state: 'corrupt', text: string}|{state: 'valid', lock: LockInfo, text: string}>}
  */
 async function inspectLock(path) {
-  let text;
-  try {
-    text = await readFile(path, 'utf8');
-  } catch (e) {
-    if (/** @type {NodeJS.ErrnoException} */ (e).code === 'ENOENT') return { state: 'missing' };
-    throw e;
+  for (let attempt = 0; ; attempt++) {
+    let text;
+    try {
+      text = await readFile(path, 'utf8');
+    } catch (e) {
+      if (/** @type {NodeJS.ErrnoException} */ (e).code === 'ENOENT') return { state: 'missing' };
+      throw e;
+    }
+    /** @type {any} */
+    let v;
+    try {
+      v = JSON.parse(text);
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) throw e;
+    }
+    if (v && typeof v === 'object' && isValidPid(v.pid)) return { state: 'valid', lock: v, text };
+    if (attempt === 1) return { state: 'corrupt', text };
+    await sleep(100);
   }
-  /** @type {any} */
-  let v;
-  try {
-    v = JSON.parse(text);
-  } catch (e) {
-    if (!(e instanceof SyntaxError)) throw e;
-  }
-  return v && typeof v === 'object' && isValidPid(v.pid) ? { state: 'valid', lock: v, text } : { state: 'corrupt', text };
 }
 
 /**
- * Creates `path` with `content` unless it exists. The content goes to a temp
- * file first and is hard-linked into place, so `path` is never seen empty or
- * half-written. False when `path` already exists.
+ * Creates `path` with `wx` and writes `content` into it; EEXIST propagates.
+ * @param {string} path
+ * @param {string} content
+ */
+async function writeNew(path, content) {
+  const fh = await open(path, 'wx');
+  try {
+    await fh.writeFile(content);
+    await fh.sync();
+  } catch (e) {
+    await fh.close().catch(() => {});
+    await rm(path, { force: true }).catch(() => {});
+    throw e;
+  }
+  await fh.close();
+}
+
+/** `link` errors of a filesystem without hard links (FAT, some network mounts). */
+const NO_HARD_LINKS = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'];
+
+/**
+ * Creates `path` with `content` unless it exists; false when it does. The
+ * content goes to a temp file that is hard-linked into place, so `path` is
+ * never seen empty or half-written. Without hard links, `path` is created
+ * with `wx` and written in place.
  * @param {string} path
  * @param {string} content
  */
 async function createExclusive(path, content) {
   const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+  await writeNew(tmp, content);
   try {
-    const fh = await open(tmp, 'wx');
-    try {
-      await fh.writeFile(content);
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-    await link(tmp, path);
+    await link(tmp, path).catch(async (e) => {
+      if (!NO_HARD_LINKS.includes(e.code)) throw e;
+      await writeNew(path, content);
+    });
     return true;
   } catch (e) {
     if (/** @type {NodeJS.ErrnoException} */ (e).code === 'EEXIST') return false;
     throw e;
   } finally {
-    await rm(tmp, { force: true });
+    await rm(tmp, { force: true }).catch(() => {});
   }
 }
 
 /**
  * Replaces `path`, last read as `staleText`, with `content`. Takeovers of the
- * same stale text are serialized by the exclusive `<path>.<digest>.takeover`
- * sentinel. A sentinel left by a dead process is taken over the same way, so
- * a live taker's sentinel is never removed by anyone else, and its owner
- * removes it without a check. False when `path` changed meanwhile or another
- * live process is taking it over.
+ * same file and stale text are serialized by an exclusive sentinel,
+ * `<root>.<digest>.takeover`. A sentinel left by a dead process is taken over
+ * the same way, so a live taker's sentinel is never removed by anyone else,
+ * and its owner removes it without a check. False when `path` changed
+ * meanwhile.
  * @param {string} path
  * @param {string} staleText
  * @param {string} content
+ * @param {string} [root] where sentinels are named from; `path` at the top
  * @returns {Promise<boolean>}
+ * @throws {LockHeldError} when a live process is taking it over: that process is about to hold the lock
  */
-async function takeOver(path, staleText, content) {
-  const sentinel = `${path}.${createHash('sha256').update(staleText).digest('hex').slice(0, 16)}.takeover`;
+async function takeOver(path, staleText, content, root = path) {
+  const digest = createHash('sha256').update(`${basename(path)}\0${staleText}`).digest('hex').slice(0, 16);
+  const sentinel = `${root}.${digest}.takeover`;
   if (!(await createExclusive(sentinel, content))) {
     const other = await inspectLock(sentinel);
     if (other.state === 'missing') return false;
-    if (other.state === 'valid' && isPidAlive(other.lock.pid)) {
-      await sleep(20 + Math.floor(Math.random() * 30));
-      return false;
-    }
-    if (!(await takeOver(sentinel, other.text, content))) return false;
+    if (other.state === 'valid' && isPidAlive(other.lock.pid)) throw new LockHeldError(other.lock.pid);
+    if (!(await takeOver(sentinel, other.text, content, root))) return false;
   }
   try {
     const now = await inspectLock(path);
@@ -171,7 +195,7 @@ async function takeOver(path, staleText, content) {
     await writeFileAtomic(path, content);
     return true;
   } finally {
-    await rm(sentinel, { force: true });
+    await rm(sentinel, { force: true }).catch(() => {});
   }
 }
 
@@ -249,9 +273,10 @@ export function createStore(repoRoot) {
     },
 
     /**
-     * Takes `.nyitl/run.lock`. A live holder is refused before anything is
-     * written. A lock whose PID is dead, or whose content is corrupt, is taken
-     * over (takeOver), so exactly one process wins.
+     * Takes `.nyitl/run.lock`. A live holder, or a live process taking the
+     * lock over, is refused before anything is written. A lock whose PID is
+     * dead, or whose content is corrupt, is taken over (takeOver), so exactly
+     * one process wins.
      * @returns {Promise<{release: () => Promise<void>, staleTakeover: boolean}>}
      */
     async acquireLock() {

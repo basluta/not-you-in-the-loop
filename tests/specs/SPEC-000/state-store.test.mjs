@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { writeFileAtomic, writeJsonAtomic, readJsonOrNull } from '../../../packages/core/src/fs-atomic.mjs';
 import { createStore, newSpecState, newState, LockHeldError, isPidAlive } from '../../../packages/core/src/state-store.mjs';
 
@@ -242,6 +243,12 @@ test('concurrent acquisitions: exactly one wins', async () => {
 const LOCK_CHILD = fileURLToPath(new URL('../../helpers/lock-child.mjs', import.meta.url));
 const LOCK_PAUSE = fileURLToPath(new URL('../../helpers/lock-pause.mjs', import.meta.url));
 
+/** @typedef {{won: boolean, staleTakeover?: boolean, error?: string, message?: string, pid?: number}} TakerResult */
+
+/** Kills the takers still running, so a failed test leaves no process behind. */
+const runningTakers = new Set();
+const killTakers = () => Promise.all([...runningTakers].map((kill) => kill()));
+
 /**
  * A separate process taking `<dir>/.nyitl/run.lock`, returned once it has
  * paused where `on` says (see lock-pause.mjs).
@@ -255,50 +262,95 @@ async function pausedTaker(dir, on, pid) {
   const child = spawn(process.execPath, ['--import', LOCK_PAUSE, LOCK_CHILD, dir], { env, stdio: ['ignore', 'pipe', 'inherit'] });
   let out = '';
   child.stdout.on('data', (d) => (out += d));
-  let exited = false;
-  const exit = new Promise((resolve) => child.on('exit', () => resolve((exited = true))));
+  let closed = false;
+  const close = new Promise((resolve) => child.on('close', () => resolve((closed = true))));
+  const kill = async () => {
+    child.kill('SIGKILL');
+    await close;
+  };
+  runningTakers.add(kill);
+  close.then(() => runningTakers.delete(kill));
   const deadline = Date.now() + 10_000;
   while (!existsSync(join(ctl, 'paused'))) {
-    if (exited) throw new Error(`the ${on} taker exited before pausing: ${out}`);
-    if (Date.now() > deadline) throw new Error(`the ${on} taker never paused`);
+    if (closed) throw new Error(`the ${on} taker exited before pausing: ${out}`);
+    if (Date.now() > deadline) {
+      await kill();
+      throw new Error(`the ${on} taker never paused`);
+    }
     await sleep(10);
   }
   return {
     pid: /** @type {number} */ (child.pid),
-    /** @returns {Promise<{won: boolean}>} */
+    kill,
+    /** @returns {Promise<TakerResult>} */
     async go() {
       await writeFile(join(ctl, 'go'), '');
-      await exit;
+      await close;
       return JSON.parse(out);
-    },
-    async kill() {
-      child.kill('SIGKILL');
-      await exit;
     },
   };
 }
 
 test('a lock still being created is held, not corrupt', async () => {
   await inTempDir(async (dir) => {
-    const holder = await pausedTaker(dir, 'created');
-    const seen = await createStore(dir).acquireLock().then(async (l) => { await l.release(); return 'won'; }, (e) => e);
-    assert.deepEqual(await holder.go(), { won: true, staleTakeover: false });
-    assert.ok(seen instanceof LockHeldError && seen.pid === holder.pid, `the second taker got ${seen}`);
+    try {
+      const holder = await pausedTaker(dir, 'created');
+      const seen = await createStore(dir).acquireLock().then(async (l) => { await l.release(); return 'won'; }, (e) => e);
+      assert.deepEqual(await holder.go(), { won: true, staleTakeover: false });
+      assert.ok(seen instanceof LockHeldError && seen.pid === holder.pid, `the second taker got ${seen}`);
+      assert.equal((await createStore(dir).readLock())?.pid, holder.pid);
+    } finally {
+      await killTakers();
+    }
   });
 });
 
 test('a takeover never removes the sentinel of a live taker, even past a crashed one', async () => {
   await inTempDir(async (dir) => {
-    await mkdir(join(dir, '.nyitl'), { recursive: true });
-    await writeFile(join(dir, '.nyitl', 'run.lock'), JSON.stringify({ pid: 2147483646, startedAt: 'dead' }));
-    const crashed = await pausedTaker(dir, 'replacing');
-    await crashed.kill();
-    const late = await pausedTaker(dir, 'read-pid', crashed.pid);
-    const inside = await pausedTaker(dir, 'replacing');
-    const results = [await late.go(), await inside.go()];
-    assert.equal(results.filter((r) => r.won).length, 1, JSON.stringify(results));
-    assert.equal(results[1].won, true, 'the taker inside the takeover wins');
+    try {
+      await mkdir(join(dir, '.nyitl'), { recursive: true });
+      await writeFile(join(dir, '.nyitl', 'run.lock'), JSON.stringify({ pid: 2147483646, startedAt: 'dead' }));
+      const crashed = await pausedTaker(dir, 'replacing');
+      await crashed.kill();
+      const late = await pausedTaker(dir, 'read-pid', crashed.pid);
+      const inside = await pausedTaker(dir, 'replacing');
+      const [lateResult, insideResult] = [await late.go(), await inside.go()];
+      assert.equal(lateResult.error, 'LockHeldError', JSON.stringify(lateResult));
+      assert.equal(lateResult.pid, inside.pid, 'the late taker is refused for the live one inside the takeover');
+      assert.deepEqual(insideResult, { won: true, staleTakeover: true });
+      assert.equal((await createStore(dir).readLock())?.pid, inside.pid);
+      assert.deepEqual((await readdir(join(dir, '.nyitl'))).filter((n) => n.endsWith('.takeover')), []);
+    } finally {
+      await killTakers();
+    }
   });
+});
+
+test('without hard links the lock is still created and taken over exclusively', async () => {
+  const fsp = createRequire(import.meta.url)('node:fs/promises');
+  const realLink = fsp.link;
+  fsp.link = async () => {
+    throw Object.assign(new Error('operation not supported'), { code: 'ENOTSUP' });
+  };
+  syncBuiltinESMExports();
+  try {
+    await inTempDir(async (dir) => {
+      const store = createStore(dir);
+      const lock = await store.acquireLock();
+      assert.equal(lock.staleTakeover, false);
+      assert.equal((await store.readLock())?.pid, process.pid);
+      await assert.rejects(createStore(dir).acquireLock(), (/** @type {any} */ e) => e instanceof LockHeldError && e.pid === process.pid);
+      await lock.release();
+      await writeFile(store.paths.lock, JSON.stringify({ pid: 2147483646, startedAt: 'dead' }));
+      const again = await store.acquireLock();
+      assert.equal(again.staleTakeover, true);
+      assert.deepEqual(await readdir(store.paths.dir), ['run.lock']);
+      await again.release();
+    });
+  } finally {
+    fsp.link = realLink;
+    syncBuiltinESMExports();
+  }
 });
 
 test('control.json: corrupt content is null and nothing is left behind', async () => {

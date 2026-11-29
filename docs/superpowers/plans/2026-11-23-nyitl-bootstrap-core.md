@@ -416,8 +416,8 @@ tests/repro/.gitkeep
   - `'active iteration round-trips and clears'`.
 - [ ] **Step 2: Run the tests.** Expected: FAIL.
 - [ ] **Step 3: Implement.**
-  - The lock is created with `fs.open(path, 'wx')`.
-  - On stale takeover, write a temp file and `rename` it over the dead lock.
+  - The lock is written to a temp file and hard-linked into place, so it never appears empty; where hard links are unsupported, it is created with `fs.open(path, 'wx')`.
+  - On stale takeover, write a temp file and `rename` it over the dead lock. Takeovers of the same stale content are serialized by an exclusive sentinel named after that content; a dead taker's sentinel is taken over the same way, never removed blindly.
   - Receipt file names zero-pad the iteration to 4 digits, so `latestMachineReceipt` can sort lexically.
 - [ ] **Step 4: Run the tests and typecheck.** Expected: PASS.
 - [ ] **Step 5: Commit** `feat(core): add atomic state store, receipts and run lock`.
