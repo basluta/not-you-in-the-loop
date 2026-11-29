@@ -137,15 +137,19 @@ export async function reconcileStartup(repo, state, index, goal) {
 
 /**
  * Adds an iteration's usage to the spec and goal totals; unknown figures
- * bump the round's null counters instead.
+ * bump the round's null counters instead, and partly known ones (a builder or
+ * a gate left the figure unknown) add their known part and bump the partial ones.
  * @param {State} state
  * @param {string} specId
- * @param {{tokens: number|null, costUsd: number|null}} usage
+ * @param {{tokens: number|null, costUsd: number|null, partial?: {tokens: boolean, costUsd: boolean}}} usage
  */
 export function applyUsage(state, specId, usage) {
   const s = state.specs[specId];
   s.iterations += 1;
   state.totals.iterations += 1;
+  const partial = (s.roundPartialUsage ??= { tokens: 0, costUsd: 0 });
+  if (usage.tokens !== null && usage.partial?.tokens) partial.tokens += 1;
+  if (usage.costUsd !== null && usage.partial?.costUsd) partial.costUsd += 1;
   if (usage.tokens === null) s.roundNullUsage.tokens += 1;
   else {
     s.tokens += usage.tokens;
@@ -353,6 +357,7 @@ export async function runSpecs({ repo, store, config, goalPath, state, pause, lo
       applyUsage(state, specId, r.usage);
       log(`${specId} iteration ${iteration}: ${r.verdict}`);
       if (r.usage.tokens === null || r.usage.costUsd === null) log(`warning: usage unknown for ${specId} iteration ${iteration}; budgets cannot count it`);
+      else if (r.usage.partial.tokens || r.usage.partial.costUsd) log(`warning: usage partly unknown for ${specId} iteration ${iteration}; budgets count only the known part`);
 
       if (r.verdict === 'breaker') return await tripBreaker('tamper', r.receipt.warnings.join('; '), r.receipt);
       if (r.verdict === 'paused') {

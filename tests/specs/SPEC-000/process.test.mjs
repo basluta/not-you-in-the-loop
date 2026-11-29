@@ -200,3 +200,12 @@ test('a finished run does not keep the event loop busy', async () => {
     assert.ok(Date.now() - started < 1800, 'no 2 s grace timer left behind');
   });
 });
+
+test('a tail never starts in the middle of a UTF-8 character', async () => {
+  // 40000 two-byte characters and one ASCII byte: the 64 KiB cut lands on a continuation byte.
+  const r = await runProcess([process.execPath, "-e", "process.stdout.write(String.fromCharCode(0xe9).repeat(40000) + 'a')"], { cwd: process.cwd() });
+  assert.equal(r.exitCode, 0);
+  assert.ok(r.stdoutTail.length > 1000);
+  assert.notEqual(r.stdoutTail.charCodeAt(0), 0xfffd, 'no replacement character at the start');
+  assert.ok(r.stdoutTail.endsWith(`${String.fromCharCode(0xe9)}a`));
+});

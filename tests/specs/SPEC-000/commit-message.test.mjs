@@ -84,3 +84,11 @@ test('verdict header has no scope when the spec has none', () => {
   assert.equal(m.split('\n')[0], 'chore: verify SPEC-003');
   assert.equal(m.split('\n')[2], 'Looks right.');
 });
+
+test('an iteration whose figure is only partly known makes the trailer partial, never unknown', () => {
+  const base = { frontmatter: fm(), configTrailers: {}, round: 1, iterations: 1, nullUsage: { tokens: 0, costUsd: 0 } };
+  const m = buildClosureMessage({ ...base, tokens: 15, costUsd: 0.01, partialUsage: { tokens: 1, costUsd: 1 } });
+  assert.match(m, /^Nyitl-Tokens: 15 \(partial\)$/m);
+  assert.match(m, /^Nyitl-Cost-USD: 0.01 \(partial\)$/m);
+  assert.match(buildClosureMessage({ ...base, tokens: 15, costUsd: 0.01 }), /^Nyitl-Tokens: 15$/m, 'partialUsage is optional');
+});

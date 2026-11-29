@@ -77,6 +77,7 @@ export function closureMessageFor({ config, spec, specState }) {
     tokens: specState.tokens - specState.roundStart.tokens,
     costUsd: specState.costUsd - specState.roundStart.costUsd,
     nullUsage: specState.roundNullUsage,
+    partialUsage: specState.roundPartialUsage ?? { tokens: 0, costUsd: 0 },
   });
 }
 

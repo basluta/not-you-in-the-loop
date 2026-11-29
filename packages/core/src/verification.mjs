@@ -118,6 +118,7 @@ function reopen(sp, entry) {
   sp.baseSha = null;
   sp.builtCommit = null;
   sp.roundNullUsage = { tokens: 0, costUsd: 0 };
+  sp.roundPartialUsage = { tokens: 0, costUsd: 0 };
   sp.stallCount = 0;
   sp.lastFailureSignature = null;
   sp.reopenFeedback = [...sp.reopenFeedback, entry];

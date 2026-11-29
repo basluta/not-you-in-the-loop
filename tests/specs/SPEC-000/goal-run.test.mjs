@@ -562,3 +562,40 @@ test('a branch switch before the next spec starts never records its baseSha', as
     await p.cleanup();
   }
 });
+
+test('a gate cost next to an unknown builder cost is partial in the trailers and the log', async () => {
+  const p = await project();
+  try {
+    /** @type {import('../../../packages/core/src/types.mjs').Gate} */
+    const auditorGate = { name: 'auditor', run: async () => ({ status: 'pass', details: 'spy', usage: { inputTokens: 10, outputTokens: 5, cacheTokens: null, costUsd: 0.01 } }) };
+    const lines = /** @type {string[]} */ ([]);
+    const r = await runGoal({ cwd: p.dir, log: (l) => lines.push(l), deps: { auditorGate } });
+    assert.equal(r.exitCode, 4, r.message);
+    const t = await commitTrailers(p.dir, 'HEAD');
+    assert.deepEqual([t['Nyitl-Tokens'], t['Nyitl-Cost-USD']], [['15 (partial)'], ['0.01 (partial)']]);
+    assert.ok(lines.some((l) => /usage partly unknown for SPEC-001 iteration 1/.test(l)), lines.join('\n'));
+    const s = /** @type {import('../../../packages/core/src/types.mjs').State} */ (await createStore(p.dir).readState());
+    assert.deepEqual([s.specs['SPEC-001'].tokens, s.specs['SPEC-001'].costUsd], [15, 0.01], 'budgets count the known part');
+  } finally {
+    await p.cleanup();
+  }
+});
+
+test('a tamper breaker after the custom gates records the failed side-effects entry', async () => {
+  const p = await project();
+  try {
+    const config = await readFile(join(p.dir, 'nyitl.config.mjs'), 'utf8');
+    const gate = "gates: [{ name: 'custom', async run(ctx) { execFileSync('git', ['config', 'nyitl.probe', 'tampered'], { cwd: ctx.repoRoot }); return { status: 'pass', details: 'ok' }; } }]";
+    await writeFile(join(p.dir, 'nyitl.config.mjs'), `import { execFileSync } from 'node:child_process';\n${config.replace(/\n};\s*$/, `,\n  ${gate}\n};\n`)}`);
+    await p.git('commit', '-qam', 'chore: a custom gate');
+    const r = await run(p);
+    assert.equal(r.exitCode, 2, r.message);
+    const receipt = JSON.parse(await readFile(join(createStore(p.dir).paths.receipts('SPEC-001'), '0001.json'), 'utf8'));
+    assert.equal(receipt.verdict, 'breaker');
+    const effects = receipt.gates.find((/** @type {{name: string}} */ g) => g.name === 'verify-side-effects');
+    assert.equal(effects.status, 'fail');
+    assert.match(effects.details, /after the custom gates: tampering during verify: git-config/);
+  } finally {
+    await p.cleanup();
+  }
+});

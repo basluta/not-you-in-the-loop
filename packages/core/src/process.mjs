@@ -59,7 +59,10 @@ class Tail {
   toString() {
     if (this.chunks.length === 0) return '';
     const all = Buffer.concat(this.chunks);
-    return all.subarray(Math.max(0, all.length - this.max)).toString('utf8');
+    let start = Math.max(0, all.length - this.max);
+    // Never start inside a UTF-8 character: skip its continuation bytes.
+    while (start < all.length && (all[start] & 0xc0) === 0x80) start++;
+    return all.subarray(start).toString('utf8');
   }
 }
 

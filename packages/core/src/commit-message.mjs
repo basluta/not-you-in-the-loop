@@ -44,14 +44,15 @@ const trailerLines = (trailers) => Object.entries(trailers).map(([k, v]) => `${k
 
 /**
  * `unknown` when every iteration of the round reported null, `<sum> (partial)`
- * when some did, `<sum>` otherwise.
+ * when some did or knew the figure only in part, `<sum>` otherwise.
  * @param {number} sum
  * @param {number} nulls
+ * @param {number} partials
  * @param {number} iterations
  */
-function usageValue(sum, nulls, iterations) {
+function usageValue(sum, nulls, partials, iterations) {
   if (iterations > 0 && nulls >= iterations) return 'unknown';
-  return nulls > 0 ? `${sum} (partial)` : `${sum}`;
+  return nulls > 0 || partials > 0 ? `${sum} (partial)` : `${sum}`;
 }
 
 /** @param {number} usd */
@@ -59,10 +60,11 @@ const roundUsd = (usd) => Number(usd.toFixed(4));
 
 /**
  * @param {{frontmatter: SpecFrontmatter, configTrailers: Record<string, string>, round: number, iterations: number,
- *   tokens: number, costUsd: number, nullUsage: {tokens: number, costUsd: number}}} args
+ *   tokens: number, costUsd: number, nullUsage: {tokens: number, costUsd: number}, partialUsage?: {tokens: number, costUsd: number}}} args
+ *   `nullUsage` counts the iterations that left a figure unknown, `partialUsage` those that knew only part of it.
  * @returns {string}
  */
-export function buildClosureMessage({ frontmatter, configTrailers, round, iterations, tokens, costUsd, nullUsage }) {
+export function buildClosureMessage({ frontmatter, configTrailers, round, iterations, tokens, costUsd, nullUsage, partialUsage = { tokens: 0, costUsd: 0 } }) {
   const { type, scope } = frontmatter.commit;
   const title = frontmatter.title.charAt(0).toLowerCase() + frontmatter.title.slice(1);
   const header = truncateHeader(`${type}${scope ? `(${scope})` : ''}: ${title}`);
@@ -72,8 +74,8 @@ export function buildClosureMessage({ frontmatter, configTrailers, round, iterat
     `Nyitl-Spec: ${frontmatter.id}`,
     `Nyitl-Round: ${round}`,
     `Nyitl-Iterations: ${iterations}`,
-    `Nyitl-Tokens: ${usageValue(tokens, nullUsage.tokens, iterations)}`,
-    `Nyitl-Cost-USD: ${usageValue(roundUsd(costUsd), nullUsage.costUsd, iterations)}`,
+    `Nyitl-Tokens: ${usageValue(tokens, nullUsage.tokens, partialUsage.tokens, iterations)}`,
+    `Nyitl-Cost-USD: ${usageValue(roundUsd(costUsd), nullUsage.costUsd, partialUsage.costUsd, iterations)}`,
   ];
   return `${header}\n\n${trailers.join('\n')}\n`;
 }

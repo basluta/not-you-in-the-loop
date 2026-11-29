@@ -43,7 +43,13 @@ const RECEIPT_TAIL_BYTES = 8192;
  * @property {'tamper'} [breakerReason]
  * @property {string} postScopeTree
  * @property {string} preIterTree
- * @property {{tokens: number|null, costUsd: number|null}} usage
+ * @property {IterationUsage} usage
+ */
+
+/**
+ * An iteration's figures. A figure is null when nobody reported it; it is
+ * partial when some participants (builder, gates) reported it and others did not.
+ * @typedef {{tokens: number|null, costUsd: number|null, partial: {tokens: boolean, costUsd: boolean}}} IterationUsage
  */
 
 /**
@@ -85,26 +91,30 @@ function failedGateName(gates) {
 }
 
 /**
- * Builder plus gate usage. A figure is null only when nothing reported it.
+ * Builder plus gate usage. A figure is null only when nothing reported it, and
+ * partial when a participant that reports usage left it unknown.
  * @param {Usage} builder
  * @param {GateResult[]} gates
- * @returns {{tokens: number|null, costUsd: number|null}}
+ * @returns {IterationUsage}
  */
 function iterationUsage(builder, gates) {
   /** @type {Usage[]} */
   const all = [builder, ...gates.map((g) => g.usage)].filter((u) => u !== null && u !== undefined && typeof u === 'object');
   /** @param {unknown} v @returns {v is number} */
   const known = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
-  const tokens = all.map((u) => totalTokens({
+  const perTokens = all.map((u) => totalTokens({
     inputTokens: known(u.inputTokens) ? u.inputTokens : null,
     outputTokens: known(u.outputTokens) ? u.outputTokens : null,
     cacheTokens: known(u.cacheTokens) ? u.cacheTokens : null,
     costUsd: null,
-  })).filter(known);
-  const costs = all.map((u) => u.costUsd).filter(known);
+  }));
+  const perCost = all.map((u) => u.costUsd);
+  const tokens = perTokens.filter(known);
+  const costs = perCost.filter(known);
   return {
     tokens: tokens.length ? tokens.reduce((a, b) => /** @type {number} */ (a) + /** @type {number} */ (b), 0) : null,
     costUsd: costs.length ? costs.reduce((a, b) => /** @type {number} */ (a) + /** @type {number} */ (b), 0) : null,
+    partial: { tokens: tokens.length > 0 && tokens.length < perTokens.length, costUsd: costs.length > 0 && costs.length < perCost.length },
   };
 }
 
@@ -380,13 +390,14 @@ export async function runIteration(args) {
       failed = custom.some((g) => g.status === 'fail');
       const effects = await runSideEffectsGate({ repo, store, config, spec, goalPath, snapshot, postScopeTree });
       violations.push(...effects.violations);
-      if (effects.breaker) return breaker(effects.breakerReasons);
       if (effects.result.status === 'fail') {
-        // One entry per gate: a failure after the custom gates replaces the earlier pass.
+        // One entry per gate: a failure after the custom gates replaces the
+        // earlier pass, also in the receipt of a breaker.
         const at = gates.findIndex((g) => g.name === 'verify-side-effects');
         gates[at] = { ...effects.result, details: `after the custom gates: ${effects.result.details}` };
         failed = true;
       }
+      if (effects.breaker) return breaker(effects.breakerReasons);
       if (pausedNow()) return pausedAfter(kept);
     }
   }

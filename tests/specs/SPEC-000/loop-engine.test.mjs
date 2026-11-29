@@ -234,7 +234,7 @@ test('pass returns an unpersisted receipt and iteration usage; state is not muta
   try {
     const { result, store, state, before } = await iterate(p);
     assert.equal(result.verdict, 'pass');
-    assert.deepEqual(result.usage, { tokens: 15, costUsd: 0.5 });
+    assert.deepEqual(result.usage, { tokens: 15, costUsd: 0.5, partial: { tokens: false, costUsd: false } });
     assert.deepEqual(result.receipt.builder.usage, { inputTokens: 10, outputTokens: 5, cacheTokens: null, costUsd: 0.5 });
     assert.equal(existsSync(store.paths.receipts('SPEC-001')), false);
     assert.equal(existsSync(store.paths.lastReceipt), false);
@@ -250,7 +250,7 @@ test('unknown usage is null', async () => {
   const p = await project({ scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }]] } });
   try {
     const { result } = await iterate(p);
-    assert.deepEqual(result.usage, { tokens: null, costUsd: null });
+    assert.deepEqual(result.usage, { tokens: null, costUsd: null, partial: { tokens: false, costUsd: false } });
   } finally {
     await p.cleanup();
   }
@@ -351,7 +351,7 @@ test('gate usage is added to the iteration usage', async () => {
     const spy = spyAuditor({ inputTokens: 100, outputTokens: 1, cacheTokens: null, costUsd: 0.25 });
     const { result } = await iterate(p, { deps: { auditorGate: spy.gate } });
     assert.equal(result.verdict, 'pass');
-    assert.deepEqual(result.usage, { tokens: 116, costUsd: 0.75 });
+    assert.deepEqual(result.usage, { tokens: 116, costUsd: 0.75, partial: { tokens: false, costUsd: false } });
     assert.deepEqual(result.receipt.gates.find((g) => g.name === 'auditor')?.usage, { inputTokens: 100, outputTokens: 1, cacheTokens: null, costUsd: 0.25 });
   } finally {
     await p.cleanup();
@@ -450,7 +450,7 @@ test('custom gates run after verify side effects; their side effects are checked
     assert.equal(spy.calls.length, 0);
     assert.equal(await p.git('log', '-1', '--format=%s'), 'chore(nyitl): checkpoint SPEC-001 iter 1 fail [verify-side-effects]');
     assert.equal(await p.read('README.md').catch(() => null), null);
-    assert.deepEqual(result.usage, { tokens: 1, costUsd: null });
+    assert.deepEqual(result.usage, { tokens: 1, costUsd: null, partial: { tokens: true, costUsd: false } }, 'the builder left its tokens unknown');
   } finally {
     await p.cleanup();
   }
