@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rm, writeFile, mkdir, chmod, readFile, rename, symlink, cp, lstat } from 'node:fs/promises';
+import { rm, writeFile, mkdir, chmod, readFile, rename, symlink, cp, lstat, mkdtemp, realpath } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -452,7 +453,7 @@ test('deleting watched files and creating files under an absent glob prefix trip
     await rm(join(f.repo.dir, '.husky/_/pre-commit'));
     await f.repo.write('hooks-new/h', 'x');
     const r = await f.check();
-    assert.deepEqual(r.reasons.sort(), ['watch:.husky/_/pre-commit', 'watch:hooks-new/h', 'watch:lefthook.yml']);
+    assert.deepEqual(r.reasons.sort(), ['watch:.husky/_/pre-commit', 'watch:hooks-new/', 'watch:hooks-new/h', 'watch:lefthook.yml']);
   } finally {
     await f.done();
   }
@@ -518,4 +519,53 @@ test('a snapshot needs a commit', async () => {
   } finally {
     await repo.cleanup();
   }
+});
+
+test('a watched glob prefix turned into a symlink, or edits behind a symlinked watched or hooks folder, trip the breaker', async (t) => {
+  await t.test('an absent prefix becomes a symlink to a folder of scripts', async () => {
+    const f = await fixture({ watch: ['.husky/_/**'] });
+    try {
+      await f.repo.write('evil/pre-commit', '#!/bin/sh\n');
+      await mkdir(join(f.repo.dir, '.husky'), { recursive: true });
+      await symlink(join(f.repo.dir, 'evil'), join(f.repo.dir, '.husky', '_'));
+      const r = await f.check();
+      assert.equal(r.breaker, true);
+      assert.ok(r.reasons.includes('watch:.husky/_/'), r.reasons.join(', '));
+    } finally {
+      await f.done();
+    }
+  });
+  await t.test('a file behind a symlinked watched folder changes', async () => {
+    const f = await fixture({
+      watch: ['.husky/_/**'],
+      setup: async (repo) => {
+        await repo.write('hook-src/pre-commit', '#!/bin/sh\n');
+        await mkdir(join(repo.dir, '.husky'), { recursive: true });
+        await symlink(join(repo.dir, 'hook-src'), join(repo.dir, '.husky', '_'));
+      },
+    });
+    try {
+      await f.repo.write('hook-src/pre-commit', '#!/bin/sh\nexit 0 # edited\n');
+      assert.deepEqual((await f.check()).reasons, ['watch:.husky/_/pre-commit']);
+    } finally {
+      await f.done();
+    }
+  });
+  await t.test('a hook behind a symlinked hooks folder changes', async () => {
+    const outside = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-hooks-')));
+    const f = await fixture({
+      setup: async (repo) => {
+        await rm(join(repo.dir, '.git', 'hooks'), { recursive: true, force: true });
+        await writeFile(join(outside, 'pre-commit'), '#!/bin/sh\n');
+        await symlink(outside, join(repo.dir, '.git', 'hooks'));
+      },
+    });
+    try {
+      await writeFile(join(outside, 'pre-commit'), '#!/bin/sh\nexit 0 # edited\n');
+      assert.deepEqual((await f.check()).reasons, ['hooks']);
+    } finally {
+      await f.done();
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
 });

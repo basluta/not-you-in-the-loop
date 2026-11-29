@@ -82,19 +82,34 @@ async function fingerprintOf(abs) {
 }
 
 /**
+ * True when `abs` is a symlink whose target is a directory.
+ * @param {string} abs
+ */
+async function isLinkToDir(abs) {
+  try {
+    return (await lstat(abs)).isSymbolicLink() && (await stat(abs)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Fingerprints the tree under `dir` without following symlinks, keyed by
  * `/`-separated relative path. `/@root` records what `dir` itself is, so a
- * directory swapped for a symlink or a file changes the map.
+ * directory swapped for a symlink or a file changes the map. With
+ * `followRoot`, a `dir` that is a symlink to a directory is walked through
+ * (only the root is followed, so no cycle is possible): a hooks folder or a
+ * watched folder kept behind a symlink still has its files fingerprinted.
  * @param {string} dir
- * @param {{skip?: (rel: string) => boolean, dirs?: boolean, want?: (rel: string) => boolean, descend?: (rel: string) => boolean}} [opts]
+ * @param {{skip?: (rel: string) => boolean, dirs?: boolean, want?: (rel: string) => boolean, descend?: (rel: string) => boolean, followRoot?: boolean}} [opts]
  * @returns {Promise<Fingerprints>}
  */
 async function walk(dir, opts = {}) {
-  const { skip = () => false, dirs = false, want = () => true, descend = () => true } = opts;
+  const { skip = () => false, dirs = false, want = () => true, descend = () => true, followRoot = false } = opts;
   const out = newMap();
   const root = await fingerprintOf(dir);
   out[ROOT] = root;
-  if (root !== 'directory') return out;
+  if (root !== 'directory' && !(followRoot && (await isLinkToDir(dir)))) return out;
   /** @param {string} rel */
   const visit = async (rel) => {
     let entries;
@@ -153,10 +168,15 @@ async function watchFingerprints(repo, watch) {
       skip: (rel) => !prefix && ['.git', '.nyitl', 'node_modules'].includes(rel),
       want: (rel) => matchAny([pattern], full(rel)),
       descend: (rel) => recursive || depth(rel) < maxDepth,
+      followRoot: true,
     });
     for (const rel of Object.keys(files)) {
       if (rel !== ROOT) out[full(rel)] = files[rel];
     }
+    // What the prefix itself is (absent, a folder, a symlink): a prefix that
+    // appears as a symlink to a folder of scripts is a change. A trailing `/`
+    // never names a file, so the key cannot clash with one.
+    if (prefix) out[`${prefix}/`] = files[ROOT];
   }
   return out;
 }
@@ -172,7 +192,7 @@ async function fingerprintAll(repo, store, config, before) {
   const hooksDir = await gitPath(repo, 'hooks');
   const hooksDirId = sha256(hooksDir);
   const hooksMoved = before !== null && get(before.hooks ?? newMap(), HOOKS_DIR) !== hooksDirId;
-  const hooks = hooksMoved ? newMap() : await walk(hooksDir);
+  const hooks = hooksMoved ? newMap() : await walk(hooksDir, { followRoot: true });
   hooks[HOOKS_DIR] = hooksDirId;
   const refs = await git(repo, ['for-each-ref', '--format=%(refname) %(objectname) %(symref)', 'refs/nyitl']);
   const configFp = newMap();
