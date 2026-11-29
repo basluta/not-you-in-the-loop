@@ -326,13 +326,16 @@ test('verify shows the real final commit, the round figures and the last receipt
 
 test('Ctrl-C while a verdict is recorded lets it finish and shows no further candidate', async () => {
   const p = await verifyProject([{ id: 'SPEC-001', status: 'built' }, { id: 'SPEC-002', status: 'built' }]);
+  /** @type {Promise<number>|undefined} */
+  let session;
   try {
     const hooks = join(p.dir, '.git', 'hooks');
     await mkdir(hooks, { recursive: true });
-    await writeFile(join(hooks, 'pre-commit'), '#!/bin/sh\ntouch .git/commit-started\nwhile [ ! -f .git/commit-go ]; do sleep 0.05; done\n');
+    await writeFile(join(hooks, 'pre-commit'), '#!/bin/sh\ntouch .git/commit-started\nwhile [ -d .git ] && [ ! -f .git/commit-go ]; do sleep 0.05; done\n');
     await chmod(join(hooks, 'pre-commit'), 0o755);
-    const { io, out, err } = scriptedIo(p.dir, { input: 'pass\n\ny\n' });
-    const session = main(['verify'], io);
+    // The second verdict is typed ahead: it must not be recorded.
+    const { io, out, err } = scriptedIo(p.dir, { input: 'pass\n\ny\npass\n\ny\n' });
+    session = main(['verify'], io);
     await waitFor(join(p.dir, '.git', 'commit-started'));
     process.emit('SIGINT');
     await writeFile(join(p.dir, '.git', 'commit-go'), '');
@@ -340,7 +343,11 @@ test('Ctrl-C while a verdict is recorded lets it finish and shows no further can
     assert.match(out.text, /recorded: SPEC-001 done/);
     assert.ok(!out.text.includes('SPEC-002: '), `the next candidate was shown:\n${out.text}`);
     assert.match(err.text, /interrupted: nothing more was recorded/);
+    assert.equal(await statusOf(p, 'SPEC-001'), 'done');
+    assert.equal(await statusOf(p, 'SPEC-002'), 'built');
   } finally {
+    await writeFile(join(p.dir, '.git', 'commit-go'), '').catch(() => {});
+    await session?.catch(() => {});
     await p.cleanup();
   }
 });

@@ -114,7 +114,9 @@ export async function isClean(repo) {
  * Case-only renames that git misses where it compares names without case
  * (`core.ignorecase`, the default on macOS and Windows): a tracked path whose
  * name on disk differs only in case shows up, when names are compared
- * exactly, as an untracked file.
+ * exactly, as an untracked file. Both names must reach the same file: with
+ * core.ignorecase on a case-sensitive filesystem (a repository copied from
+ * macOS) they can be two files.
  * @param {string} repo
  * @returns {Promise<{from: string, to: string}[]>}
  */
@@ -124,10 +126,17 @@ export async function caseOnlyRenames(repo) {
   const others = (await git(repo, ['-c', 'core.ignorecase=false', 'ls-files', '-z', '--others', '--exclude-standard'])).stdout.split('\0').filter(Boolean);
   if (others.length === 0) return [];
   const tracked = new Map((await git(repo, ['ls-files', '-z'])).stdout.split('\0').filter(Boolean).map((p) => [p.toLowerCase(), p]));
-  return others.flatMap((to) => {
+  const pairs = others.flatMap((to) => {
     const from = tracked.get(to.toLowerCase());
     return from !== undefined && from !== to ? [{ from, to }] : [];
   });
+  /** @param {{from: string, to: string}} pair */
+  const sameFile = async ({ from, to }) => {
+    const [a, b] = await Promise.all([lstat(join(repo, from)), lstat(join(repo, to))]).catch(() => [null, null]);
+    return a !== null && b !== null && a.dev === b.dev && a.ino === b.ino;
+  };
+  const same = await Promise.all(pairs.map(sameFile));
+  return pairs.filter((_, i) => same[i]);
 }
 
 /**
@@ -366,11 +375,12 @@ export function fullDiff(repo, baseSha, tmpDir) {
  */
 export async function checkpointCommit(repo, { message, trailers }) {
   await git(repo, ['add', '-A']);
-  // `add -A` keeps the old case of a case-only rename: swap the index entries by hand.
+  // `add -A` keeps the old case of a case-only rename: swap the index entries
+  // by hand. `-f`: the file was tracked, even if an ignore rule names it now.
   const renames = await caseOnlyRenames(repo);
   if (renames.length) {
     await git(repo, ['--literal-pathspecs', 'rm', '--cached', '-q', '--', ...renames.map((r) => r.from)]);
-    await git(repo, ['--literal-pathspecs', 'add', '--', ...renames.map((r) => r.to)]);
+    await git(repo, ['--literal-pathspecs', 'add', '-f', '--', ...renames.map((r) => r.to)]);
   }
   const staged = await git(repo, ['diff', '--cached', '--quiet'], { allowFail: true });
   if (staged.code === 0) return null;

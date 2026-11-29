@@ -445,10 +445,12 @@ test('applyUsage also counts unknown and partial figures for the whole spec, pas
   const s = newState({ goalId: 'G', branch: 'b', runOptions: RUN_OPTIONS });
   s.specs['SPEC-001'] = newSpecState();
   applyUsage(s, 'SPEC-001', { tokens: null, costUsd: null });
-  s.specs['SPEC-001'].roundNullUsage = { tokens: 0, costUsd: 0 };
+  // A new round resets only the round counters (verification's reopen).
+  Object.assign(s.specs['SPEC-001'], { roundNullUsage: { tokens: 0, costUsd: 0 }, roundPartialUsage: { tokens: 0, costUsd: 0 } });
   applyUsage(s, 'SPEC-001', { tokens: 10, costUsd: 0.1, partial: { tokens: true, costUsd: false } });
-  assert.deepEqual(s.specs['SPEC-001'].nullUsage, { tokens: 1, costUsd: 1 });
-  assert.deepEqual(s.specs['SPEC-001'].partialUsage, { tokens: 1, costUsd: 0 });
+  const sp = s.specs['SPEC-001'];
+  assert.deepEqual([sp.roundNullUsage, sp.roundPartialUsage], [{ tokens: 0, costUsd: 0 }, { tokens: 1, costUsd: 0 }]);
+  assert.deepEqual([sp.nullUsage, sp.partialUsage], [{ tokens: 1, costUsd: 1 }, { tokens: 1, costUsd: 0 }]);
 });
 
 test('sharedStartup reconciles a pending verdict, re-reads state and releases the lock on error', async () => {

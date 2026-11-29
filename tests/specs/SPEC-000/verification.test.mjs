@@ -132,7 +132,10 @@ test('recordVerdict refuses a spec that is not eligible', async () => {
 });
 
 test('fail reopens the spec and its transitive built dependents and starts a new round', async () => {
-  const worked = { iterations: 3, tokens: 1200, costUsd: 0.75, baseSha: 'a'.repeat(40), builtCommit: 'b'.repeat(40), roundNullUsage: { tokens: 1, costUsd: 2 }, stallCount: 2, lastFailureSignature: 'sig' };
+  const worked = {
+    iterations: 3, tokens: 1200, costUsd: 0.75, baseSha: 'a'.repeat(40), builtCommit: 'b'.repeat(40), roundNullUsage: { tokens: 1, costUsd: 2 },
+    roundPartialUsage: { tokens: 1, costUsd: 0 }, nullUsage: { tokens: 1, costUsd: 2 }, partialUsage: { tokens: 1, costUsd: 0 }, stallCount: 2, lastFailureSignature: 'sig',
+  };
   const { p, store } = await verifyProject([
     { id: 'SPEC-001', status: 'built', extra: worked },
     { id: 'SPEC-002', status: 'built', dependsOn: ['SPEC-001'], extra: worked },
@@ -160,6 +163,8 @@ test('fail reopens the spec and its transitive built dependents and starts a new
       assert.equal(sp.baseSha, null, id);
       assert.equal(sp.builtCommit, null, id);
       assert.deepEqual(sp.roundNullUsage, { tokens: 0, costUsd: 0 }, id);
+      assert.deepEqual(sp.roundPartialUsage, { tokens: 0, costUsd: 0 }, id);
+      assert.deepEqual([sp.nullUsage, sp.partialUsage], [{ tokens: 1, costUsd: 2 }, { tokens: 1, costUsd: 0 }], `${id}: the whole-spec counters survive`);
       assert.equal(sp.stallCount, 0, id);
       assert.equal(sp.lastFailureSignature, null, id);
       assert.deepEqual(sp.reopenFeedback, [{ spec: 'SPEC-001', round: 1, note }], id);

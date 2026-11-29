@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { truncateHeader, wrapText, buildClosureMessage, buildVerdictMessage } from '../../../packages/core/src/commit-message.mjs';
+import { truncateHeader, wrapText, buildClosureMessage, buildVerdictMessage, describeUsage } from '../../../packages/core/src/commit-message.mjs';
 import { parseSpec } from '../../../packages/core/src/spec-parser.mjs';
 import { specText } from '../../helpers/spec-text.mjs';
 
@@ -50,6 +50,16 @@ test('a spec trailer overrides the config default of the same key, whatever its 
   const lines = m.split('\n');
   assert.deepEqual(lines.filter((l) => /^changelog-it:/i.test(l)), ['Changelog-IT: from the spec']);
   assert.ok(lines.includes('Team: core'));
+});
+
+test('describeUsage applies the trailer rule to each field on its own', () => {
+  assert.deepEqual(describeUsage({ iterations: 0, tokens: 0, costUsd: 0 }), { tokens: '0 tokens', cost: '$0.00' });
+  assert.deepEqual(describeUsage({ iterations: 2, tokens: 1500, costUsd: 0.4242 }), { tokens: '1500 tokens', cost: '$0.42' });
+  assert.deepEqual(
+    describeUsage({ iterations: 2, tokens: 0, costUsd: 0.5, nullUsage: { tokens: 2, costUsd: 0 }, partialUsage: { tokens: 0, costUsd: 1 } }),
+    { tokens: 'unknown tokens', cost: '$0.50 (partial)' },
+  );
+  assert.deepEqual(describeUsage({ iterations: 3, tokens: 10, costUsd: 0, nullUsage: { tokens: 1, costUsd: 3 } }), { tokens: '10 (partial) tokens', cost: 'cost unknown' });
 });
 
 test('usage trailers read unknown, partial or exact', () => {

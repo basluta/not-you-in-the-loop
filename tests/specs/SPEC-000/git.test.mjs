@@ -312,6 +312,43 @@ test('where git folds case, isClean sees a case-only rename and checkpointCommit
   }
 });
 
+test('a case-only rename of a tracked file that an ignore rule now names is still recorded', async (t) => {
+  const repo = await makeRepo({ files: { 'keep.txt': 'x\n' } });
+  try {
+    if ((await repo.git('config', '--bool', 'core.ignorecase').catch(() => 'false')) !== 'true') {
+      t.skip('needs a case-insensitive filesystem');
+      return;
+    }
+    await repo.write('.gitignore', `${await repo.read('.gitignore')}Build/\n`);
+    await repo.write('Build/out.txt', 'kept on purpose\n');
+    await repo.git('add', '-f', 'Build/out.txt', '.gitignore');
+    await repo.git('commit', '-qm', 'chore: track a built file');
+    await rename(join(repo.dir, 'Build'), join(repo.dir, 'tmp-dir'));
+    await rename(join(repo.dir, 'tmp-dir'), join(repo.dir, 'build'));
+    assert.ok(await checkpointCommit(repo.dir, { message: 'chore: rename', trailers: {} }), 'the rename is committed');
+    assert.deepEqual((await repo.git('ls-files')).split('\n').filter((p) => /out\.txt$/.test(p)), ['build/out.txt']);
+  } finally {
+    await repo.cleanup();
+  }
+});
+
+test('core.ignorecase on a case-sensitive filesystem never turns two files into a rename', async (t) => {
+  const repo = await makeRepo({ files: { 'Foo.txt': 'tracked\n' } });
+  try {
+    if ((await repo.git('config', '--bool', 'core.ignorecase').catch(() => 'false')) === 'true') {
+      t.skip('needs a case-sensitive filesystem');
+      return;
+    }
+    // A repository copied from macOS keeps core.ignorecase = true.
+    await repo.git('config', 'core.ignorecase', 'true');
+    await repo.write('foo.txt', 'a different file\n');
+    await checkpointCommit(repo.dir, { message: 'chore: checkpoint', trailers: {} });
+    assert.ok((await repo.git('ls-files')).split('\n').includes('Foo.txt'), 'Foo.txt is still tracked');
+  } finally {
+    await repo.cleanup();
+  }
+});
+
 test('a relative tmpDir resolves against the process, consistently', async () => {
   const repo = await makeRepo({ files: { 'a.txt': 'a\n' } });
   const elsewhere = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-cwd-')));
