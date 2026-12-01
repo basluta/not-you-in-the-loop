@@ -41,7 +41,7 @@ Design: `docs/superpowers/specs/2026-11-25-intake-approval-planner-design.md`, s
 ## Requirements
 
 - **REQ-011-01** THE SYSTEM SHALL extend the plugin registry with `registerCommand(name, command)` and `registerRunGuard(guard)`, and SHALL expose the registered commands and run guards in the plugin runtime.
-- **REQ-011-02** IF a plugin registers a command whose name does not match `^[a-z][a-z0-9-]*$` or is one of `init`, `run`, `pause`, `resume`, `status`, `verify`, `watch`, `ui` and `help`, THEN THE SYSTEM SHALL raise a ConfigError.
+- **REQ-011-02** IF a plugin registers a command whose name does not match `^[a-z][a-z0-9-]*$` or is one of `init`, `run`, `pause`, `resume`, `status`, `verify`, `watch`, `ui`, `report` and `help`, THEN THE SYSTEM SHALL raise a ConfigError.
 - **REQ-011-03** IF two plugins register the same command name or the same run guard name, THEN THE SYSTEM SHALL raise a ConfigError naming the plugins and the name.
 - **REQ-011-04** IF a command has no non-empty `summary` or no `run` function, or a run guard has no `name` or no `check` function, THEN THE SYSTEM SHALL raise a ConfigError.
 - **REQ-011-05** WHEN the CLI receives a first argument that is not a built-in command, THE SYSTEM SHALL load the configuration layers and the plugins as `run` does, honouring `--config <path>` and `NYITL_NO_USER_CONFIG=1`, run the plugin command registered under that name with the remaining arguments, call the runtime's `dispose()` whatever the outcome, and exit with the code the command returned.

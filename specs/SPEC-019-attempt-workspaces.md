@@ -15,6 +15,10 @@ scope:
     - "packages/core/src/state-store.mjs"
     - "packages/core/src/startup.mjs"
     - "packages/core/src/tamper.mjs"
+    - "packages/core/src/loop-engine.mjs"
+    - "packages/core/src/goal-runner.mjs"
+    - "packages/core/src/config.mjs"
+    - "packages/core/src/process.mjs"
     - "packages/core/src/types.mjs"
     - "packages/core/src/index.mjs"
     - "tests/specs/SPEC-019/**"
@@ -30,23 +34,27 @@ budget:
 
 # SPEC-019 — Attempt workspaces
 
-Design: `docs/superpowers/specs/2026-12-01-orchestration-strategies-design.md`, section 4.
+Design: `docs/superpowers/specs/2026-12-01-orchestration-strategies-design.md`, section 4, as amended by section 14.
 
 Isolated git worktrees that the harness creates, checks, keeps and harvests: the shared layer under best-of-N (SPEC-020) and lanes (SPEC-021).
 
 ## Requirements
 
-- **REQ-019-01** WHEN `createWorkspace({ repo, base, label })` is called, THE SYSTEM SHALL create a detached git worktree of `base` at `<git common dir>/nyitl-workspaces/<label>`, outside the working tree.
-- **REQ-019-02** IF a label does not match `^[A-Za-z0-9._-]+$` or a workspace with that label exists, THEN THE SYSTEM SHALL refuse without creating anything.
-- **REQ-019-03** THE SYSTEM SHALL record each workspace in `state.workspaces` with its label, spec, path and base before creating it, and SHALL remove the entry once the workspace is removed.
-- **REQ-019-04** WHEN a workspace is kept, THE SYSTEM SHALL commit its whole tree, unsigned and without hooks, and store the commit at `refs/nyitl/workspaces/<spec>/<label>`.
-- **REQ-019-05** THE SYSTEM SHALL keep every workspace before removing it, so that no workspace is removed without a ref holding its tree.
-- **REQ-019-06** WHEN a kept workspace is harvested and its commit's parent is the branch's HEAD, THE SYSTEM SHALL fast-forward the branch to it.
-- **REQ-019-07** WHEN a kept workspace is harvested and its commit's parent is not the branch's HEAD, THE SYSTEM SHALL apply its diff with `git apply --index --3way`, and IF the patch does not apply THEN THE SYSTEM SHALL leave the branch, the index and the tree unchanged and report the conflict.
-- **REQ-019-08** IF the main tree is dirty, THEN THE SYSTEM SHALL refuse to create a workspace.
-- **REQ-019-09** THE SYSTEM SHALL run tamper detection for a workspace on its own HEAD and in-progress operations and on the shared git metadata, treating a commit made inside it as an `agent-commit`.
-- **REQ-019-10** WHEN the shared startup finds entries in `state.workspaces`, THE SYSTEM SHALL keep and remove each leftover workspace and prune git's worktree list before anything else runs.
-- **REQ-019-11** WHEN a pause arrives while workspaces are running, THE SYSTEM SHALL abort their builders, run the Scope gate in each, keep and remove each workspace, and pause as today.
+- **REQ-019-01** WHEN `createWorkspace({ repo, spec, label, originBase, checkout })` is called, THE SYSTEM SHALL create a detached git worktree of `checkout` at `<workspaces.dir>/<repo hash>/<label>`, `workspaces.dir` defaulting to `<os.tmpdir()>/nyitl-workspaces`, outside the working tree and outside `.git`.
+- **REQ-019-02** IF a label does not match `^[A-Za-z0-9._-]+$`, or a workspace with that label already exists in `state.workspaces`, on disk or as `refs/nyitl/workspaces/<spec>/<label>`, THEN THE SYSTEM SHALL refuse without creating anything.
+- **REQ-019-03** THE SYSTEM SHALL record each workspace in `state.workspaces` with its label, spec, path, `originBase` and `checkout` before creating it, and SHALL remove the entry once the workspace is removed.
+- **REQ-019-04** WHERE `workspaces.setup` is configured, THE SYSTEM SHALL run that argv in each new workspace, without a shell and with its timeout, before any builder, and SHALL treat the workspace as failed when it fails.
+- **REQ-019-05** WHEN a workspace is kept and its tree is clean, THE SYSTEM SHALL point `refs/nyitl/workspaces/<spec>/<label>` at its HEAD.
+- **REQ-019-06** WHEN a workspace is kept and its tree is dirty, THE SYSTEM SHALL commit it, unsigned and without hooks, with the trailers `Nyitl-Spec` and `Nyitl-Checkpoint: agent`, and point `refs/nyitl/workspaces/<spec>/<label>` at that commit, never at a branch.
+- **REQ-019-07** THE SYSTEM SHALL keep every workspace before removing it.
+- **REQ-019-08** WHEN a kept workspace is harvested, THE SYSTEM SHALL apply `git diff --binary --full-index <originBase> <kept commit>` to the main tree with `git apply --index --3way`, never moving HEAD.
+- **REQ-019-09** IF a harvest's apply fails, THEN THE SYSTEM SHALL run `git reset -q --hard HEAD` and `git clean -fd` on the main tree and report the conflict.
+- **REQ-019-10** IF the main tree is dirty, THEN THE SYSTEM SHALL refuse to create a workspace or to harvest one.
+- **REQ-019-11** THE SYSTEM SHALL make every harness write to `state.json`, receipts, `refs/nyitl/**` and git's worktree list go through one queue, one write at a time, and SHALL update the tamper baseline each write touches, so that the harness's own writes never trip the breaker.
+- **REQ-019-12** THE SYSTEM SHALL check each workspace for tampering on its own HEAD, its in-progress operations, its metadata under `<git common dir>/worktrees/<name>/` and the shared git metadata, treating a commit made inside it as an `agent-commit`.
+- **REQ-019-13** IF the main working tree or `refs/heads/<branch>` changes during workspace work, other than by a harvest, THEN THE SYSTEM SHALL trip the `tamper` breaker.
+- **REQ-019-14** WHEN `resume` recovers a crash, after the branch check and the verdict reconciliation, THE SYSTEM SHALL, for each entry of `state.workspaces`, run tamper detection against its snapshot, run the Scope gate restoring violations, then keep and remove it, pruning and dropping an entry whose directory is missing.
+- **REQ-019-15** WHEN a pause arrives during workspace work, THE SYSTEM SHALL abort the builder and verify process groups, then run tamper detection and the Scope gate in each workspace, keep and remove each one, and pause as today.
 
 ## Human verification
 

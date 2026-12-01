@@ -208,9 +208,9 @@ It then groups rounds by strategy signature and prints, per group, the number of
 | SPEC-018 | Auditor lenses | SPEC-001, SPEC-010, SPEC-026 (external memory design, section 5) |
 | SPEC-019 | Attempt workspaces | SPEC-011 |
 | SPEC-020 | Best-of-N iterations | SPEC-018, SPEC-019 |
-| SPEC-021 | Parallel lanes for independent specs | SPEC-019 |
+| SPEC-021 | Parallel lanes for independent specs | SPEC-019, SPEC-020 (section 14, item 10) |
 | SPEC-022 | Planner council | SPEC-015 |
-| SPEC-023 | Verbatim brief | SPEC-015 |
+| SPEC-023 | Verbatim brief | SPEC-015, SPEC-022 (section 14, item 14) |
 | SPEC-024 | Per-spec strategy | SPEC-020, SPEC-021 |
 | SPEC-025 | Strategy report | SPEC-024 |
 
@@ -236,3 +236,64 @@ It then groups rounds by strategy signature and prints, per group, the number of
 7. The council ranks with a Borda count, and the owner picks with `--use`; no synthesis of plans.
 8. The brief is quoted line by line so it cannot open a section of the spec.
 9. The report never recommends a strategy, and flags groups under five rounds.
+
+## 14. Amendments from the design review
+
+Gemini reviewed this design and SPEC-018…025 on 2026-12-01 (10 high, 9 medium, 3 low findings). Every finding is applied below; this section overrides any earlier section it contradicts, and SPEC-018…025 are rewritten to match.
+
+1. **One writer, moving baselines (H1).** Inside one nyitl process, every harness mutation — `state.json`, receipts, `refs/nyitl/**`, `git worktree add/remove/prune` — goes through one queue, one at a time. Each harness write also updates the tamper baseline it touches, so a sibling attempt's or lane's check never mistakes the harness's own writes for tampering.
+2. **The main tree is guarded too (H1).** While attempts or lanes run, the main working tree must stay clean and `refs/heads/<branch>` unchanged, except during a harvest by the harness. Any other change trips the `tamper` breaker. Each workspace's check also covers its own git metadata under `<git common dir>/worktrees/<name>/`.
+3. **Workspaces outside the repository and `.git` (H5).** Workspaces live in `<workspaces.dir>/<repo hash>/<label>`, with `workspaces.dir` defaulting to `<os.tmpdir()>/nyitl-workspaces`. An optional `workspaces.setup` argv (for example `["npm", "ci"]`) runs in each new workspace, without a shell and with a timeout, so its dependencies are its own and never the main tree's.
+4. **Crash recovery and pause (H2).** Leftover workspaces are recovered only by `resume` from `running`, after the branch check and the verdict reconciliation of the shared startup. For each one: tamper detection against its snapshot, the Scope gate (restoring violations), then keep and remove. A missing directory is pruned and its entry dropped. A pause aborts the builder and verify process groups, then runs the same sequence.
+5. **Keep and harvest (H4).** Keep points the ref at the workspace's `HEAD` when it is clean; otherwise it commits, unsigned and without hooks, with `Nyitl-Spec` and `Nyitl-Checkpoint: agent`. That commit lives only under `refs/nyitl/workspaces/**`, never on the branch. Each workspace records `originBase` (the branch commit its work started from) and `checkout` (what it was created from). The harvest always applies `git diff --binary --full-index <originBase> <kept>` to the main tree with `git apply --index --3way`, never moving `HEAD`, so the existing checkpoint and closure flow squashes, hooks and signs it as today. A failed apply runs `git reset -q --hard HEAD` and `git clean -fd` on the main tree, which was clean before.
+6. **Best-of-N ranking and safety (H6).** Attempts that passed every deterministic gate rank first, by smaller diff, then by lower k. Failing attempts rank by the furthest gate they reached in pipeline order, then a non-zero diff before a zero diff, then lower k. A `tamper` result in any attempt aborts every attempt and trips the breaker. Each attempt runs the SPEC-010 `post-test` gates and their side-effect check. The `pre-auditor` gates, their side-effect check and the auditor run only on fully passing attempts, in ranking order.
+7. **Lane integration is a full check (H3, H7).** Before touching the main tree, the runner persists `integrating: { spec, preHarvestHead, ref }`. It then runs a tamper snapshot, the harvest, the Scope gate on the harvested changes, the DB, test and `post-test` gates, the side-effect check, the `pre-auditor` gates, the side-effect check again, and the auditor whenever `HEAD` moved since the lane's `originBase`. Closure follows. Any failure, closure included, resets the main tree to `preHarvestHead` and cleans it. It also counts one failing iteration with an `integration` gate in its receipt (budgets and stall included) and moves the spec's `baseSha` to the current `HEAD` before the spec is queued again. `resume` rolls back an `integrating` entry left by a crash.
+8. **Lanes: labels, breakers, state (H7, L3).**
+   - Lane labels are `<spec>-r<round>-l<n>`, with n increasing, so no ref is ever overwritten.
+   - Any breaker in a lane pauses the other lanes (keeping their work) and stops the run with one `breakerReason` and a `breakerSpec`. `resume` continues every lane.
+   - `state.lanes` lists `{ spec, label, originBase, ref, status }`.
+   - A lone runnable spec runs in the main tree as today.
+   - Lanes start eagerly: as soon as a slot is free and an eligible spec exists.
+   - Integration is a critical section: a pause waits for it to finish or roll back.
+   - On `resume` from `paused`, the human's changes become a `manual` checkpoint as today. Each lane then restarts from its kept tree, keeping its `originBase`, so its harvest applies on top of the human's commit.
+9. **Case folding (H9).** When `core.ignorecase=true`, scope overlap is decided on case-folded globs and prefixes. An empty literal prefix (`**/x`) overlaps every glob.
+10. **Best-of-N never runs in a lane (H10).** A spec whose resolved strategy uses best-of-N runs alone, as if `lane: false`. SPEC-021 depends on SPEC-020.
+11. **Adapter descriptors (M3).** Lenses, `bestOf.adapters` and council members accept an adapter name or `{ adapter, model?, options? }`. A model is never inherited across different adapters. A bare name gets the builder's options only when it is the builder's adapter. Council members can also name a profile from the intake plugin option `profiles`.
+12. **Usage sums (M6).** Combining usage across lenses, attempts or council members sums the known numbers and is `null` only when every part is `null`. A `partial` flag records that some parts were unknown, and `roundNullUsage` counts the iteration as partial.
+13. **Council (M1, M2, L3).**
+   - It inherits every SPEC-015 precondition (lock, clean tree, bundle checks, capability checks for every member, all before any spawn).
+   - It rejects bad `--council` lists and its combination with `--use` or `--adapter`.
+   - Every member votes, including one whose proposal failed. A vote may be fenced and must give a reason for each label. Zero valid votes means no ranking and exit 1.
+   - The shuffle is a Fisher–Yates pass over the valid plans in `--council` order, from the last index down, with `j = floor(u · (i + 1))`. `u` comes from `sfc32` seeded with the first 16 bytes of `sha256(bundleHash + ':' + n)` as four big-endian uint32 words, after 15 discarded outputs. Councils are numbered from 1.
+   - A record is saved even when a council fails: `labels.json`, `proposals/<label>.json`, `votes/<member>.json`, `ranking.json` and `record.json`.
+   - `councilMaxUsd` is checked against the bundle's cumulative recorded council cost, before proposals and before votes. An unknown cost counts as 0 with a warning.
+   - `--use` refuses a council whose bundle hash differs from the current one.
+14. **Brief (M4).**
+   - `brief` must be a string.
+   - It is split on `\r\n`, `\r` or `\n`, quoted with `> `, and blank lines become `>`.
+   - It is placed before `## Requirements` and counts toward `maxContextBytes`.
+   - It also goes into the council's vote prompt.
+   - SPEC-023 depends on SPEC-022. The SPEC-006 change (REQ-006-12) lives in SPEC-006 itself.
+15. **Strategy (M5).**
+   - Precedence applies field by field. `--best-of <n>` sets n with `when: always`, and `--best-of 1` turns best-of-N off. `--lanes` never overrides `lane: false`. `lenses: []` and `bestOf: false` turn a strategy off.
+   - `receipt.strategy` is `{ signature, lenses, bestOf, lane }`.
+   - The signature joins with `;`, in this order and omitting unset parts: `lenses=<names, sorted, joined by +>`, `bestOf=<n>@<when>[:<adapters joined by +>]`, `lane=off`. With no strategy it is `default`.
+   - A strategy is resolved when a spec starts and again whenever flags change on `resume`.
+   - The closure preflight message carries `Nyitl-Strategy`.
+   - `report` becomes a reserved built-in command name in SPEC-011.
+16. **Report definitions (M8).**
+   - "Never recommends" is a property of the design, not a requirement.
+   - A single-builder iteration counts as one attempt.
+   - Paused receipts count neither as iterations nor in wall time.
+   - A generalist audit's findings appear under the lens `general`.
+   - The first-verification share is the rounds whose first verdict was `pass` over the rounds with at least one verdict.
+   - Medians: the middle value, the mean of the two middle values for an even count, and `null` for zero rounds. A partially known cost counts its known part and is flagged.
+   - Receipts without a strategy count as `default`. `--spec` filters both views.
+   - The JSON schema is fixed in SPEC-025.
+17. **Specs and scopes (H8, M7, M9, L1, L2).**
+   - `scope.allow` lists gain the modules each spec must touch.
+   - SPEC-021 depends on SPEC-020, and SPEC-023 on SPEC-022, with their verify suites.
+   - `createWorkspace` takes `spec`, `originBase` and `checkout`.
+   - Attempts are numbered `k = 1…N`, with `adapters[(k − 1) mod length]`, `1 ≤ maxParallel ≤ n`, `iteration_timeout_ms` per attempt, iteration hooks once per iteration, and budgets checked before each batch and each auditor call.
+   - Custom lens names cannot reuse built-in names. Lens verdicts are `pass | fail | unavailable | modified`. `auditor.timeout_ms` applies per lens. Lenses without a configured auditor are a ConfigError.
+   - The EARS keywords are corrected.
