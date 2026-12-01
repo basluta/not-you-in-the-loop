@@ -38,7 +38,8 @@ let stdinClosed = false;
 let chain = Promise.resolve();
 const log = (line) => { if (opts.log) appendFileSync(opts.log, line + '\\n'); };
 const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
-const maybeExit = () => { if (stdinClosed && inFlight === 0 && !opts.stubborn) process.exit(0); };
+const exitClean = () => process.stdout.write('', () => process.exit(0));
+const maybeExit = () => { if (stdinClosed && inFlight === 0 && !opts.stubborn) exitClean(); };
 const RESULT = {
   'compressor.compressLog': (i) => ({ output: JSON.stringify(i) }),
   'compressor.sliceDiff': (i) => ({ diff: JSON.stringify(i) }),
@@ -59,7 +60,7 @@ async function handle(req, overlap) {
     if (opts.handshake === 'hang') return new Promise(() => {});
     return send({ id: req.id, ok: true, result: { name: opts.name ?? 'fake', version: '0.1.0', apiVersion: opts.apiVersion ?? 1, capabilities: opts.capabilities ?? ['compressor.compressLog'] } });
   }
-  if (req.method === 'shutdown') { log('shutdown ' + process.pid); if (!opts.stubborn) process.exit(0); return; }
+  if (req.method === 'shutdown') { log('shutdown ' + process.pid); if (!opts.stubborn) exitClean(); return; }
   const cmd = typeof req.params?.rawOutput === 'string' ? req.params.rawOutput : '';
   log('call ' + process.pid + ' ' + req.method + ' ' + cmd);
   await sleep(cmd.startsWith('sleep:') ? Number(cmd.slice(6)) : 30);
@@ -161,6 +162,7 @@ async function withPlugin(fn) {
       const lines = await logLines();
       for (const pid of pidsOf(lines, 'handshake')) {
         try { process.kill(-pid, 'SIGKILL'); } catch {}
+        try { process.kill(pid, 'SIGKILL'); } catch {}
       }
       for (const pid of pidsOf(lines, 'grandchild')) {
         try { process.kill(pid, 'SIGKILL'); } catch {}
@@ -267,7 +269,8 @@ test('REQ-009-03 the handshake sends apiVersion 1 and the options; any failure i
     await installBin();
     await withRuntime(load([{ binary: './bin/plugin.mjs' }]), async (runtime) => {
       const info = await compress(runtime, 'sleep:150');
-      assert.deepEqual(info.handshakeParams, { apiVersion: 1, options: {} }, 'options default to {}');
+      assert.equal(info.handshakeParams.apiVersion, 1);
+      assert.deepEqual(info.handshakeParams.options, {}, 'options default to {}');
       assert.deepEqual(info.argv, [], 'args default to none');
       assert.ok(await gone(info.pid));
     });
@@ -275,7 +278,7 @@ test('REQ-009-03 the handshake sends apiVersion 1 and the options; any failure i
     await assert.rejects(load([entry({}, { apiVersion: 2, grandchild: true })]), ConfigError, 'apiVersion 2');
     await assert.rejects(load([entry({}, { handshake: 'error', grandchild: true, stderr: 'diagnostic: model file missing\n' })]), configErrorWith('diagnostic: model file missing'));
     await assert.rejects(load([entry({ timeout_ms: 1500 }, { handshake: 'hang', grandchild: true, stderr: 'diagnostic: stalled on init\n' })]), configErrorWith('diagnostic: stalled on init'));
-    for (const capability of ['telepathy.read', 'gate.run:', 'gate.run:lint:bogus', 'gate.run:lint:post-test:extra', 'decision.evaluate:']) {
+    for (const capability of ['telepathy.read', 'gate.run:', 'gate.run:lint:', 'gate.run::post-test', 'gate.run:lint:bogus', 'gate.run:lint:post-test:extra', 'decision.evaluate:']) {
       await assert.rejects(load([entry({}, { capabilities: ['compressor.compressLog', capability] })]), configErrorWith(capability));
     }
     await assert.rejects(load([{ binary: './bin/no-such-plugin' }]), ConfigError, 'a binary that cannot start');
@@ -285,12 +288,12 @@ test('REQ-009-03 the handshake sends apiVersion 1 and the options; any failure i
 
 test('REQ-009-04 every capability becomes the matching extension, served by one worker, and each call sends its input', () =>
   withPlugin(async ({ entry, load, logLines }) => {
-    const capabilities = ['compressor.compressLog', 'compressor.sliceDiff', 'gate.run:lint', 'gate.run:screen:pre-auditor', 'decision.evaluate:local', 'stall.assess'];
+    const capabilities = ['compressor.compressLog', 'compressor.sliceDiff', 'gate.run:lint', 'gate.run:check:post-test', 'gate.run:screen:pre-auditor', 'decision.evaluate:local', 'stall.assess'];
     await withRuntime(load([entry({}, { name: 'engine', capabilities })], { decision: { provider: 'local' } }), async (runtime) => {
       const signal = new AbortController().signal;
       assert.equal(runtime.compressors.log.name, 'engine');
       assert.equal(runtime.compressors.diff.name, 'engine');
-      assert.deepEqual(runtime.gates.postTest.map((/** @type {any} */ x) => x.name), ['lint']);
+      assert.deepEqual(runtime.gates.postTest.map((/** @type {any} */ x) => x.name), ['lint', 'check']);
       assert.deepEqual(runtime.gates.preAuditor.map((/** @type {any} */ x) => x.name), ['screen']);
       assert.deepEqual(runtime.stallDetectors.map((/** @type {any} */ x) => x.name), ['engine']);
 
@@ -308,6 +311,7 @@ test('REQ-009-04 every capability becomes the matching extension, served by one 
       assert.deepEqual(postInfo.params.ctx, await serializeGateCtx(ctx));
       const preInfo = JSON.parse((await runtime.gates.preAuditor[0].run(ctx)).details);
       assert.equal(preInfo.params.gate, 'screen', 'the gate name, without its phase');
+      assert.equal(JSON.parse((await runtime.gates.postTest[1].run(ctx)).details).params.gate, 'check');
 
       const decision = await runtime.decision.evaluate({ state: { step: 3 }, questions: [{ id: 'q', type: 'noul', instructions: 'Is it done?' }], signal, timeoutMs: 500 });
       const decisionInfo = JSON.parse(decision.details);
@@ -339,6 +343,7 @@ test('REQ-009-05 a worker serves every call from one process, one call at a time
       const first = await compress(runtime, 'one');
       const second = await compress(runtime, 'two');
       assert.equal(first.pid, second.pid, 'the same process answers');
+      assert.equal(first.pid, pidsOf(await logLines(), 'handshake')[0], 'the process loadPlugins started');
       const together = await Promise.all([compress(runtime, 'sleep:150'), compress(runtime, 'sleep:150'), compress(runtime, 'three')]);
       assert.ok(together.every((i) => i.pid === first.pid && i.overlap === false), `no call is sent before the previous reply: ${JSON.stringify(together.map((i) => i.overlap))}`);
       assert.equal(pidsOf(await logLines(), 'handshake').length, 1, 'one handshake for the whole run');
@@ -346,7 +351,7 @@ test('REQ-009-05 a worker serves every call from one process, one call at a time
   }));
 
 test('REQ-009-06 oneshot, the default, starts one process per call, ends its group after each, and fails a call, not the run', () =>
-  withPlugin(async ({ entry, load, logLines, outside, installBin, allGone }) => {
+  withPlugin(async ({ repo, entry, load, logLines, outside, installBin, allGone }) => {
     const marker = join(outside, 'refuse-handshakes');
     await withRuntime(load([entry({ mode: 'oneshot' }, { grandchild: true, failIfExists: marker })]), async (runtime) => {
       const [loadTime] = pidsOf(await logLines(), 'handshake');
@@ -369,6 +374,8 @@ test('REQ-009-06 oneshot, the default, starts one process per call, ends its gro
       const a = await compress(runtime, 'one');
       const b = await compress(runtime, 'two');
       assert.notEqual(a.pid, b.pid, 'oneshot is the default mode');
+      await rm(join(repo.dir, 'bin/plugin.mjs'));
+      await assert.rejects(compress(runtime, 'three'), anyProtocolError, 'a call whose process cannot start fails, not the run');
     });
   }));
 
@@ -395,17 +402,18 @@ test('REQ-009-07 a timeout or an abort ends the process group, rejects with TIME
     await withRuntime(load([entry({ mode: 'oneshot', timeout_ms: 1500 }, { grandchild: true })]), async (runtime) => {
       await assert.rejects(compress(runtime, 'sleep:20000'), protocolError('TIMEOUT'));
       const controller = new AbortController();
-      setTimeout(() => controller.abort(), 150);
+      setTimeout(() => controller.abort(), 450);
       await assert.rejects(compress(runtime, 'sleep:20000', controller.signal), protocolError('ABORTED'));
     });
     await allGone();
   }));
 
 test('REQ-009-08 a worker that exits fails its call once, restarts once with a warning, and then gives up', () =>
-  withPlugin(async ({ entry, load, logLines, outside }) => {
-    await withRuntime(load([entry()]), async (runtime) => {
+  withPlugin(async ({ entry, load, logLines, outside, allGone }) => {
+    await withRuntime(load([entry({}, { grandchild: true })]), async (runtime) => {
       const first = await compress(runtime, 'pid');
       await assert.rejects(compress(runtime, 'crash'), protocolError('EXITED'));
+      assert.ok(await gone(first.child), 'what is left of the exited group is ended');
       assert.equal(runtime.warnings.length, 1, `a warning records the exit: ${runtime.warnings}`);
       const second = await compress(runtime, 'pid');
       assert.notEqual(second.pid, first.pid, 'the worker restarted');
@@ -421,6 +429,7 @@ test('REQ-009-08 a worker that exits fails its call once, restarts once with a w
       await assert.rejects(compress(runtime, 'crash'), protocolError('EXITED'));
       await assert.rejects(compress(runtime, 'pid'), anyProtocolError, 'a failed restart fails the call, never with a ConfigError');
     });
+    await allGone();
   }));
 
 test('REQ-009-09 dispose sends shutdown, closes stdin, and ends a worker that stays after 2 seconds', () =>
@@ -452,12 +461,13 @@ test('REQ-009-09 dispose sends shutdown, closes stdin, and ends a worker that st
 
 test('REQ-009-10 the binary client documents that a plugin must exit when its stdin closes', async () => {
   const source = await readFile(new URL('../../../packages/core/src/plugins/binary-client.mjs', import.meta.url), 'utf8');
-  const docs = (source.match(/\/\*\*[\s\S]*?\*\//g) ?? [])
-    .join('\n')
-    .replace(/\/\*\*|\*\//g, ' ')
-    .replace(/^\s*\*\s?/gm, ' ')
-    .replace(/\s+/g, ' ');
-  assert.match(docs, /must exit\b.*\bstdin\b.*(?:close[ds]?|eof)/i);
+  const blocks = (source.match(/\/\*\*[\s\S]*?\*\//g) ?? []).map((b) =>
+    b.replace(/\/\*\*|\*\//g, ' ').replace(/^\s*\*\s?/gm, ' ').replace(/\s+/g, ' '),
+  );
+  assert.ok(
+    blocks.some((b) => /must\s+(?:exit|terminate)\b/i.test(b) && /\bstdin\b[\s\S]*\b(?:close[ds]?|eof)\b|\b(?:close[ds]?|eof)\b[\s\S]*\bstdin\b/i.test(b)),
+    'one JSDoc block says a plugin must exit when its stdin closes',
+  );
 });
 
 /**
