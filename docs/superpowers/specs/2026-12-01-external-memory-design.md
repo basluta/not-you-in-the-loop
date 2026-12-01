@@ -165,3 +165,59 @@ One section titled `Memory`. For each usable source: its name, URL, ref and comm
 4. Offline runs use the last copy and say so; only `required` sources stop a run.
 5. Prompt caps: 16 KiB per section, 32 KiB in all, cut with an explicit marker.
 6. One `Nyitl-Context` trailer per source on each closure commit, so git records which memory a spec was built with.
+
+## 9. Amendments from the design review
+
+Gemini reviewed this design and SPEC-026/027 on 2026-12-01 (8 high, 8 medium, 2 low findings). Every finding is applied below. This section overrides any earlier section it contradicts, and the two specs are rewritten to match.
+
+1. **A fingerprint that runs no git and misses nothing (H1).** The memory fingerprint lists the direct entries of `.nyitl/memory/`, so unexpected siblings show. For each configured source it then takes either `absent` or a stat walk of the whole checkout, `.git` included: relative path, type, size, mode, mtime and ctime, never following symlinks. It never runs git, so a planted `core.fsmonitor` cannot execute, and a change to `.git/config`, the index (`--assume-unchanged`), refs or a smuggled file always shows. `prepare` removes unconfigured entries under `.nyitl/memory/`. The core's repair of `.nyitl/` skips owned paths, and the core checks provider fingerprints again after the auditor passes, before closure.
+2. **No symlinks, filters, hooks or LFS (H2, H3).** Every memory git operation runs:
+   - with `core.symlinks=false`, `core.hooksPath=/dev/null` and `core.fsmonitor=false`;
+   - with an empty attribute source (`--attr-source`), so no `.gitattributes` filter, LFS or eol rule applies, and the plugin refuses to run on a git too old for it;
+   - with `GIT_LFS_SKIP_SMUDGE=1`;
+   - with `GIT_ALLOW_PROTOCOL` limited to the source's own protocol;
+   - with `--no-local` for local paths, and `--` before positional URLs and refs.
+
+   `MEMORY.md`/`README.md` must be regular files, read with a byte cap. Sizes never follow symlinks.
+3. **Validated inputs (H3, M7, M8).**
+   - `ref` is a full 40- or 64-hex commit, or a name that `git check-ref-format --allow-onelevel` accepts and that does not start with `-`.
+   - URLs carry no user info. Hosts may not start with `-`. Control characters and whitespace are rejected everywhere.
+   - Option types and ranges are checked, and `yaml` is not a dependency (L1).
+   - `nyitl init --memory` validates the same way, normalises names exactly (section 4.1, refined in SPEC-027), and writes values with `JSON.stringify`.
+4. **Fenced, role-scoped reference (H4, M4).**
+   - Each section is wrapped in `<nyitl-reference provider="…" title="…">…</nyitl-reference>`, with any closing tag inside it escaped. Titles and file names are cleaned of control and bidi characters, and the excerpt is fenced as code.
+   - The core's precedence clause now names reference sections: they are never instructions, and owned paths are never written.
+   - Each source has `roles` (`builder`, `auditor`, `planner`; default `builder` and `planner`). An auditor sees a source only when the owner opts it in, so one compromised repository cannot steer maker and checker together by default.
+   - The single generalist audit of SPEC-001 stays unchanged; auditor lenses (SPEC-018) receive auditor-role sections.
+5. **Startup order (H5, M2).**
+   1. preconditions and lock;
+   2. verdict and closure reconciliation;
+   3. plugins;
+   4. crash recovery of an interrupted iteration, comparing provider fingerprints with the snapshot — `fingerprint` works from options and disk alone, before `prepare`;
+   5. run guards;
+   6. `prepare`.
+
+   `run --dry-run` never calls `prepare`. Commands reach providers only through the lock handle (`handle.contextSections`).
+6. **Owned paths (H6).**
+   - Each entry must read `.nyitl/<subdir>/**`, with a subdir that is not core-reserved and not another provider's.
+   - Owned paths require a `fingerprint`.
+   - When an optional provider's `prepare` fails, its `provide` and `fingerprint` are skipped and its owned paths go back into the generic `.nyitl/` fingerprint.
+7. **One section per source (H7, M8).**
+   - `provide` returns a list of sections; the memory plugin returns one per source, titled `Memory: <name>`, with the read-only instruction at its top.
+   - Caps are in UTF-8 bytes, fence and preamble included: 16 KiB per section, cut at a line (or code point) boundary with a marker giving the kept bytes. In total, 32 KiB in provider and return order, later sections dropped whole.
+   - Sources of dropped sections are not recorded. `provide` has a per-provider timeout (default 30 s) and an aborted signal; `fingerprint` has a 10 s limit.
+8. **`required` wiring (H8).** The memory plugin registers its provider as `required` when any source is `required`. `prepare` throws only for a failed required source; optional failures are warnings.
+9. **Robust refresh (M1).**
+   - A first clone goes into `.nyitl/tmp/` and is renamed into place only after `HEAD` and the size (MiB, `.git` included) check out.
+   - An existing checkout must have a valid `HEAD` and the configured URL as `origin`; otherwise it is re-cloned and never used as a fallback.
+   - Without `ref`, the plugin fetches `origin HEAD`. An oversized update returns to the previous commit, which counts as offline use.
+   - An abort kills the git process group and never falls back.
+10. **Audit (M3, M6).**
+    - Providers get `log` and `warn`. Their warnings land in every receipt of the run (`contextWarnings`); `receipt.context` lists `{ provider, role, sources }`, `[]` when there are none.
+    - The planner records its context sources and warnings in the plan record.
+    - Provider names and returned shapes are validated, and trailer values are cleaned of newlines.
+    - A missing commit reads `unknown`. The closure preflight carries the `Nyitl-Context` trailers.
+    - A failed required `prepare` prints its reason, disposes the plugins and releases the lock.
+    - The breaker reason stays `tamper`, with `context:<provider>` as the violation.
+11. **Scopes and suites (M5).** SPEC-026 may touch `packages/core/src/plugins/**`, `state-store.mjs` and `packages/cli/src/**`, and runs SPEC-001's suite. SPEC-027 may touch `packages/cli/bin/nyitl.mjs`, `packages/cli/src/**` and `packages/cli/templates/**`.
+12. **Wording (L2).** EARS triggers are corrected, log lines are pinned, read-only git calls use `GIT_OPTIONAL_LOCKS=0`, and section 4.4 is corrected: Scope never sees the memory only because `.nyitl/` must stay gitignored.

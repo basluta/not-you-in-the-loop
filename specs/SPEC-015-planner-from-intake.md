@@ -51,7 +51,7 @@ Design: `docs/superpowers/specs/2026-11-25-intake-approval-planner-design.md`, s
 - **REQ-015-21** WHERE `--replace-drafts` is given, IF a spec naming the bundle is not a `draft`, THEN THE SYSTEM SHALL exit 1, naming that spec, without spawning the planner.
 - **REQ-015-22** WHERE `--replace-drafts` is given and every spec naming the bundle is a `draft`, THE SYSTEM SHALL delete those drafts once the new result is valid and before numbering, so that their IDs are reused, and SHALL rewrite the goal file in use when it lists only them.
 - **REQ-015-23** WHEN planning succeeds, THE SYSTEM SHALL print the new spec IDs and titles, the planner's questions, the converters' warnings and the planner's usage, save a record as `.nyitl/intake/<id>/plan-<n>.json` with `n` counted from 1, and commit nothing.
-- **REQ-015-24** THE SYSTEM SHALL add the context sections of `ctx.contextSections(null)` (SPEC-026) to the planner prompt, after the context files.
+- **REQ-015-24** THE SYSTEM SHALL, once REQ-015-02 to REQ-015-06 pass, add the sections of the lock handle's `contextSections(null)` (SPEC-026) to the planner prompt after the context files, outside `maxContextBytes`, and record their sources and warnings in the plan record.
 
 ## Human verification
 
