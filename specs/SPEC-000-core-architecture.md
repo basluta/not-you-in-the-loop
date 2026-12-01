@@ -95,6 +95,19 @@ Design: `docs/superpowers/specs/2026-11-22-nyitl-bootstrap-design.md`, with the 
 - **REQ-000-48** THE SYSTEM SHALL run adapters read-only, with image and PDF attachments, for work that must not change the repository. [SPEC-012]
 - **REQ-000-49** THE SYSTEM SHALL provide an intake converter extension point, and SHALL convert Word and Excel files into text with Node built-ins only. [SPEC-014]
 
+### 9. Orchestration strategies
+
+Every strategy is opt-in and stated by the owner; nyitl never infers one.
+
+- **REQ-000-57** WHERE auditor lenses are configured, THE SYSTEM SHALL run one focused audit per lens and fail the auditor gate when any lens fails. [SPEC-018]
+- **REQ-000-58** THE SYSTEM SHALL run attempts and lanes in git worktrees outside the working tree, keeping each one's tree as a ref before removing it, and SHALL be the only one to move their work into the branch. [SPEC-019]
+- **REQ-000-59** WHERE best-of-N applies, THE SYSTEM SHALL run N builders in parallel and keep the best attempt that passes every gate, counting every attempt's usage against the budgets. [SPEC-020]
+- **REQ-000-60** WHERE lanes are configured, THE SYSTEM SHALL run at the same time only specs that do not depend on each other and whose scopes do not overlap, and SHALL check each one again on the main tree before closing it. [SPEC-021]
+- **REQ-000-61** WHEN the owner asks for a planner council, THE SYSTEM SHALL have models of different families propose plans and rank them blind, and SHALL write specs only from the plan the owner picks. [SPEC-022]
+- **REQ-000-62** WHERE an intake bundle holds a brief, THE SYSTEM SHALL copy it verbatim into every spec planned from it. [SPEC-023]
+- **REQ-000-63** THE SYSTEM SHALL resolve each spec's strategy from the CLI, the spec and the configuration, and SHALL record it in every receipt. [SPEC-024]
+- **REQ-000-64** THE SYSTEM SHALL report, from its receipts, what each strategy cost and delivered, without recommending one. [SPEC-025]
+
 ## Design coverage
 
 | Design section | Requirements |

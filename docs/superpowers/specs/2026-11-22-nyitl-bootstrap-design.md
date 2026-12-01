@@ -614,7 +614,9 @@ Manual watcher takeover belongs to SPEC-002, which will use `mode` and `watcherP
   "specs": [
     "SPEC-001", "SPEC-002", "SPEC-003", "SPEC-004", "SPEC-005", "SPEC-006",
     "SPEC-007", "SPEC-008", "SPEC-009", "SPEC-010", "SPEC-011", "SPEC-012",
-    "SPEC-013", "SPEC-014", "SPEC-015", "SPEC-016", "SPEC-017"
+    "SPEC-013", "SPEC-014", "SPEC-015", "SPEC-016", "SPEC-017",
+    "SPEC-018", "SPEC-019", "SPEC-020", "SPEC-021", "SPEC-022", "SPEC-023",
+    "SPEC-024", "SPEC-025"
   ]
 }
 ```
@@ -625,7 +627,7 @@ Manual watcher takeover belongs to SPEC-002, which will use `mode` and `watcherP
 - SPEC-005 depends on SPEC-004;
 - SPEC-006 depends on SPEC-003 and SPEC-017 (which builds on SPEC-016).
 
-**Amended by the owner on 2026-11-25.** The goal also holds the plugin system (SPEC-007…010, `2026-11-24-plugin-extension-system-design.md`), the plugin commands and run guards, read-only adapters, intake bundles, client approval and planner (SPEC-011…015, `2026-11-25-intake-approval-planner-design.md`) and persona generation (SPEC-016…017, `2026-11-25-agentic-personas-plugin-design.md`). SPEC-006 moves into the `nyitl:personas` plugin package, and so depends on SPEC-017, which covers SPEC-016 (personas design, amendment 8).
+**Amended by the owner on 2026-11-25.** The goal also holds the plugin system (SPEC-007…010, `2026-11-24-plugin-extension-system-design.md`), the plugin commands and run guards, read-only adapters, intake bundles, client approval and planner (SPEC-011…015, `2026-11-25-intake-approval-planner-design.md`) persona generation (SPEC-016…017, `2026-11-25-agentic-personas-plugin-design.md`) and, amended again on 2026-12-01, the orchestration strategies (SPEC-018…025, `2026-12-01-orchestration-strategies-design.md`). SPEC-006 moves into the `nyitl:personas` plugin package, and so depends on SPEC-017, which covers SPEC-016 (personas design, amendment 8).
 
 SPEC-000 is `kind: master`. GOAL.json is human-owned.
 

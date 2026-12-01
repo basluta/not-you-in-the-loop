@@ -38,6 +38,7 @@ The driver runs generated personas against the application to find the bugs happ
 - **REQ-006-09** THE SYSTEM SHALL record each run's seed, session, persona, scenario, commands, outputs and the commits under test in a run record under `.nyitl/personas/`.
 - **REQ-006-10** WHERE the owner asks a persona to rehearse a built spec's human verification objective, THE SYSTEM SHALL report early warnings only.
 - **REQ-006-11** THE SYSTEM SHALL ensure that personas never record a verdict, never write or alter a human verification objective, and never edit a scenario's expected outcomes.
+- **REQ-006-12** THE SYSTEM SHALL pass each scenario step to the agent that drives the persona verbatim, quoted, never paraphrased (orchestration design, section 8).
 
 ## Human verification
 
