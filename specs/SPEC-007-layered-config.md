@@ -44,7 +44,7 @@ Design: `docs/superpowers/specs/2026-11-24-plugin-extension-system-design.md`, s
 - **REQ-007-12** THE SYSTEM SHALL list every loaded configuration file in `sources`, in load order.
 - **REQ-007-13** THE SYSTEM SHALL treat a bare plugin binary name (one without a `/`) as a command on `PATH` and SHALL NOT add it to `protectedPaths`.
 - **REQ-007-14** IF `opts.configPath` names a file that does not exist, THEN THE SYSTEM SHALL raise a ConfigError naming it.
-- **REQ-007-15** THE SYSTEM SHALL treat as not set a top-level key other than `gates` and `plugins` whose value is `null`, a `null` value in `goalBudget`, and a `null` `opts.userConfigPath` or `opts.configPath`, so that none of them clears a value set by a lower layer.
+- **REQ-007-15** THE SYSTEM SHALL treat as not set a top-level key other than `gates` and `plugins` whose value is `null` and a `null` `opts.userConfigPath` or `opts.configPath`, and SHALL never let a `null` value in `goalBudget` replace a value set by a lower layer, keeping it `null` when no lower layer sets that key.
 - **REQ-007-16** THE SYSTEM SHALL resolve a relative `opts.configPath`, and a relative plugin module or binary path declared in any layer, against `repoRoot`.
 
 ## Human verification

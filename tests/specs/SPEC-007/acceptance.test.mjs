@@ -434,11 +434,13 @@ test('REQ-007-10 nyitl.local.mjs, an explicit config and plugin paths inside the
       }
     },
   );
-  await withLayers({ repo: '{}' }, async (l) => {
+  await withLayers({ repo: `{ plugins: [{ module: './optional-local.mjs', optional: true }] }` }, async (l) => {
     const config = await l.load();
-    assert.ok(config.protectedPaths.includes('nyitl.local.mjs'), `a missing nyitl.local.mjs is still protected: ${config.protectedPaths}`);
     const deny = globalDeny({ config, goalPath: 'specs/GOAL.json', spec: SPEC });
-    assert.ok(!config.tamper.watch.includes('nyitl.local.mjs') && !deny.includes('nyitl.local.mjs'), 'only an existing protected path joins tamper.watch and the global deny');
+    for (const missing of ['nyitl.local.mjs', 'optional-local.mjs']) {
+      assert.ok(config.protectedPaths.includes(missing), `a missing ${missing} is still protected: ${config.protectedPaths}`);
+      assert.ok(!config.tamper.watch.includes(missing) && !deny.includes(missing), `only an existing protected path joins tamper.watch and the global deny: ${missing}`);
+    }
   });
 });
 
@@ -472,7 +474,10 @@ test('REQ-007-11 configuration files and plugin paths outside the repository are
   });
   await withLayers({}, async (l) => {
     const missingPlugin = join(l.outside, 'optional-missing.mjs');
-    await writeFile(join(l.repo.dir, 'nyitl.config.mjs'), cfg(`{ plugins: [{ module: ${JSON.stringify(missingPlugin)}, optional: true }] }`));
+    await writeFile(
+      join(l.repo.dir, 'nyitl.config.mjs'),
+      cfg(`{ plugins: [{ module: ${JSON.stringify(missingPlugin)}, optional: true }, { module: './optional-local.mjs', optional: true }] }`),
+    );
     const config = await l.load();
     const store = createStore(l.repo.dir);
     /** @type {[string, string][]} */
@@ -480,9 +485,11 @@ test('REQ-007-11 configuration files and plugin paths outside the repository are
       [l.userPath, `{ auditor: { adapter: 'command' } }`],
       [missingPlugin, plugin('late')],
       [join(l.repo.dir, 'nyitl.local.mjs'), `{ auditor: { adapter: 'command' } }`],
+      [join(l.repo.dir, 'optional-local.mjs'), plugin('late-local')],
     ];
     for (const [file, body] of creations) {
       const snapshot = await takeSnapshot({ repo: l.repo.dir, store, config, spec: 'SPEC-007', iteration: 1 });
+      if (file.startsWith(l.outside)) assert.ok(fingerprinted(snapshot, file), `a missing outside file is fingerprinted by absolute path: ${file}`);
       const clean = await checkTamper({ repo: l.repo.dir, store, config, snapshot });
       assert.equal(clean.breaker, false, `missing files that stay missing do not trip the breaker: ${clean.reasons}`);
       await writeFile(file, cfg(body));
@@ -535,11 +542,29 @@ test('REQ-007-14 a missing explicit config path is a ConfigError naming it', () 
 test('REQ-007-15 null means not set, in a layer and in the options', () =>
   withLayers(
     {
-      repo: `{ builder: ${builder('repo')}, auditor: { adapter: 'claude', model: 'repo-model' }, decision: { provider: 'repo-decider' }, goalBudget: { max_usd: 9 } }`,
-      local: `{ builder: null, auditor: null, decision: null, goalBudget: { max_usd: null, max_tokens: 50 } }`,
+      repo: `{
+        builder: ${builder('repo')}, auditor: { adapter: 'claude', model: 'repo-model' }, decision: { provider: 'repo-decider' },
+        goalBudget: { max_usd: 9 }, paths: { specs: 'docs/specs' }, verify: { test: 'repo-test' }, budget: { max_iterations: 4 },
+        commit: { sign: false, trailers: { R: '1' } }, tamper: { watch: ['repo.yml'] }, context: { files: ['REPO.md'] },
+        hooks: { onBreaker() {} }, compressors: { log: 'repo-log' },
+      }`,
+      local: `{
+        builder: null, auditor: null, decision: null, goalBudget: { max_usd: null, max_tokens: 50 },
+        paths: null, verify: null, budget: null, commit: null, tamper: null, context: null, hooks: null, compressors: null,
+      }`,
     },
     async (l) => {
       const config = await l.load();
+      assert.equal(config.paths.specs, 'docs/specs');
+      assert.deepEqual(config.configWarnings, [], 'a null paths is not an override to warn about');
+      assert.equal(config.verify.test, 'repo-test');
+      assert.equal(config.budget.max_iterations, 4);
+      assert.equal(config.commit.sign, false);
+      assert.equal(config.commit.trailers.R, '1');
+      assert.ok(config.tamper.watch.includes('repo.yml'));
+      assert.ok(config.context.files.includes('REPO.md'));
+      assert.equal(typeof config.hooks.onBreaker, 'function');
+      assert.equal(config.compressors.log, 'repo-log');
       assert.deepEqual(config.builder.options.argv, ['node', 'repo.mjs'], 'a null builder never resets the one below');
       assert.equal(config.auditor.adapter, 'claude', 'a null auditor never disables the one below');
       assert.equal(config.auditor.model, 'repo-model');
