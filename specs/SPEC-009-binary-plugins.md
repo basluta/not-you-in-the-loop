@@ -2,7 +2,7 @@
 id: SPEC-009
 title: Binary plugin protocol over NDJSON
 kind: task
-status: draft
+status: ready
 depends_on: ["SPEC-008"]
 context_files: []
 commit:
@@ -50,4 +50,4 @@ Design: `docs/superpowers/specs/2026-11-24-plugin-extension-system-design.md`, s
 
 ## Human verification
 
-**Objective:** TODO(human)
+**Objective:** On a throwaway repo I declare as a `worker` binary plugin a small script that answers the NDJSON protocol and offers `compressor.compressLog` returning its own process id, and I call `loadPlugins` from a short Node script: I see two `compressLog` calls answered by the same process id, and after `dispose()` I see no process of the plugin left running. Then I make its handshake reply `apiVersion: 2`, and I see a ConfigError.
