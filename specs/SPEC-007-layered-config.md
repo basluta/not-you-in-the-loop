@@ -2,7 +2,7 @@
 id: SPEC-007
 title: Layered external configuration
 kind: task
-status: draft
+status: ready
 depends_on: []
 context_files: []
 commit:
@@ -49,4 +49,4 @@ Design: `docs/superpowers/specs/2026-11-24-plugin-extension-system-design.md`, s
 
 ## Human verification
 
-**Objective:** TODO(human)
+**Objective:** On a throwaway repo I add a gitignored `nyitl.local.mjs` that replaces the builder with a different command, and I see `nyitl run` use that builder instead of the one in `nyitl.config.mjs`. Then I make that builder edit `nyitl.local.mjs`, and I see the run stop on the `tamper` breaker.
