@@ -71,7 +71,8 @@ The hand-built bootstrap core (loop, gates, goal runner, pause and resume, human
 | SPEC-005 | Control plane dashboard, with a verification view |
 | SPEC-006 | Agentic persona driver, in the `nyitl:personas` plugin |
 | SPEC-007 | Layered configuration (user, repository, local): `ready`, with its locked tests and the owner's objective |
-| SPEC-008…011 | Plugin system: registry, binary plugins, loop integration, commands and run guards |
+| SPEC-008 | Plugin registry and ESM plugin loader: `ready`, with its locked tests and the owner's objective |
+| SPEC-009…011 | Plugin system: binary plugins, loop integration, commands and run guards |
 | SPEC-012…015 | Intake bundles: drawings and documents, client approval, read-only planner |
 | SPEC-016…017 | Seeded persona generation and variance with a temperature |
 | SPEC-018…025 | Orchestration strategies, all opt-in: auditor lenses, attempt workspaces, best-of-N, parallel lanes, planner council, verbatim brief, per-spec strategy, strategy report |

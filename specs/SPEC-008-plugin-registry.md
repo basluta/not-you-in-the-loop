@@ -2,7 +2,7 @@
 id: SPEC-008
 title: Plugin registry and ESM plugin loader
 kind: task
-status: draft
+status: ready
 depends_on: ["SPEC-007"]
 context_files: []
 commit:
@@ -51,4 +51,4 @@ Design: `docs/superpowers/specs/2026-11-24-plugin-extension-system-design.md`, s
 
 ## Human verification
 
-**Objective:** TODO(human)
+**Objective:** On a throwaway repo I declare in `nyitl.config.mjs` a plugin module that registers an adapter `echo` and a gate `scope`, and I call `loadPlugins` from a short Node script: I see a ConfigError naming the built-in gate `scope`. Then I rename the gate to `lint` and add an `optional: true` plugin whose file is missing, and I see the runtime list the `echo` adapter, the `lint` gate under `postTest`, and one warning for the missing plugin.
