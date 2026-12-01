@@ -458,7 +458,7 @@ No test calls a real model. Tests use temporary git repos, and a fake planner th
 | SPEC-012 | Read-only adapter runs with attachments | — | core adapters |
 | SPEC-013 | Intake bundles, client approval and the run guard | SPEC-011 | `packages/plugin-intake` |
 | SPEC-014 | Intake converters for Word and Excel files | SPEC-011 | core registry; `packages/plugin-intake` |
-| SPEC-015 | Planner from an intake bundle | SPEC-012, SPEC-013, SPEC-014 | `packages/plugin-intake` |
+| SPEC-015 | Planner from an intake bundle | SPEC-012, SPEC-013, SPEC-014, SPEC-026 (external memory design, section 5) | `packages/plugin-intake` |
 
 ## 12. Left to the builder
 

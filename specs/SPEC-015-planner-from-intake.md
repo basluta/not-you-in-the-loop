@@ -3,7 +3,7 @@ id: SPEC-015
 title: Planner from an intake bundle
 kind: task
 status: draft
-depends_on: ["SPEC-012", "SPEC-013", "SPEC-014"]
+depends_on: ["SPEC-012", "SPEC-013", "SPEC-014", "SPEC-026"]
 context_files: []
 commit:
   type: feat
@@ -16,7 +16,7 @@ scope:
   locked:
     - "tests/specs/SPEC-015/acceptance.test.mjs"
 verify:
-  test: "node --test 'tests/specs/SPEC-000/**/*.test.mjs' 'tests/specs/SPEC-007/**/*.test.mjs' 'tests/specs/SPEC-008/**/*.test.mjs' 'tests/specs/SPEC-009/**/*.test.mjs' 'tests/specs/SPEC-010/**/*.test.mjs' 'tests/specs/SPEC-011/**/*.test.mjs' 'tests/specs/SPEC-012/**/*.test.mjs' 'tests/specs/SPEC-013/**/*.test.mjs' 'tests/specs/SPEC-014/**/*.test.mjs' 'tests/specs/SPEC-015/**/*.test.mjs'"
+  test: "node --test 'tests/specs/SPEC-000/**/*.test.mjs' 'tests/specs/SPEC-007/**/*.test.mjs' 'tests/specs/SPEC-008/**/*.test.mjs' 'tests/specs/SPEC-009/**/*.test.mjs' 'tests/specs/SPEC-010/**/*.test.mjs' 'tests/specs/SPEC-011/**/*.test.mjs' 'tests/specs/SPEC-012/**/*.test.mjs' 'tests/specs/SPEC-013/**/*.test.mjs' 'tests/specs/SPEC-014/**/*.test.mjs' 'tests/specs/SPEC-026/**/*.test.mjs' 'tests/specs/SPEC-015/**/*.test.mjs'"
   typecheck: "npm run typecheck"
 budget:
   max_iterations: 8
@@ -51,6 +51,7 @@ Design: `docs/superpowers/specs/2026-11-25-intake-approval-planner-design.md`, s
 - **REQ-015-21** WHERE `--replace-drafts` is given, IF a spec naming the bundle is not a `draft`, THEN THE SYSTEM SHALL exit 1, naming that spec, without spawning the planner.
 - **REQ-015-22** WHERE `--replace-drafts` is given and every spec naming the bundle is a `draft`, THE SYSTEM SHALL delete those drafts once the new result is valid and before numbering, so that their IDs are reused, and SHALL rewrite the goal file in use when it lists only them.
 - **REQ-015-23** WHEN planning succeeds, THE SYSTEM SHALL print the new spec IDs and titles, the planner's questions, the converters' warnings and the planner's usage, save a record as `.nyitl/intake/<id>/plan-<n>.json` with `n` counted from 1, and commit nothing.
+- **REQ-015-24** THE SYSTEM SHALL add the context sections of `ctx.contextSections(null)` (SPEC-026) to the planner prompt, after the context files.
 
 ## Human verification
 

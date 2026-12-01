@@ -3,7 +3,7 @@ id: SPEC-018
 title: Auditor lenses
 kind: task
 status: draft
-depends_on: ["SPEC-001", "SPEC-010"]
+depends_on: ["SPEC-001", "SPEC-010", "SPEC-026"]
 context_files: []
 commit:
   type: feat
@@ -19,7 +19,7 @@ scope:
   locked:
     - "tests/specs/SPEC-018/acceptance.test.mjs"
 verify:
-  test: "node --test 'tests/specs/SPEC-000/**/*.test.mjs' 'tests/specs/SPEC-001/**/*.test.mjs' 'tests/specs/SPEC-007/**/*.test.mjs' 'tests/specs/SPEC-008/**/*.test.mjs' 'tests/specs/SPEC-009/**/*.test.mjs' 'tests/specs/SPEC-010/**/*.test.mjs' 'tests/specs/SPEC-018/**/*.test.mjs'"
+  test: "node --test 'tests/specs/SPEC-000/**/*.test.mjs' 'tests/specs/SPEC-001/**/*.test.mjs' 'tests/specs/SPEC-007/**/*.test.mjs' 'tests/specs/SPEC-008/**/*.test.mjs' 'tests/specs/SPEC-009/**/*.test.mjs' 'tests/specs/SPEC-010/**/*.test.mjs' 'tests/specs/SPEC-011/**/*.test.mjs' 'tests/specs/SPEC-026/**/*.test.mjs' 'tests/specs/SPEC-018/**/*.test.mjs'"
   typecheck: "npm run typecheck"
 budget:
   max_iterations: 8
@@ -43,6 +43,7 @@ Several focused audits instead of one generalist audit: the talk's team of speci
 - **REQ-018-08** IF any lens fails or is unavailable, THEN THE SYSTEM SHALL fail the auditor gate with details naming every lens with its verdict and findings.
 - **REQ-018-09** THE SYSTEM SHALL store in the gate's `meta.lenses` each lens's `name`, `verdict`, `findings` and `usage`, and SHALL report as the gate's usage the sum of the lenses' usage.
 - **REQ-018-10** THE SYSTEM SHALL add the warning `maker and checker share a brain` for each lens whose adapter and model are the builder's.
+- **REQ-018-11** THE SYSTEM SHALL add `GateCtx.contextSections` (SPEC-026) to every lens's prompt, after the constitution and before the spec.
 
 ## Human verification
 

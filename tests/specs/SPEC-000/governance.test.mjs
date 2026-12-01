@@ -48,17 +48,18 @@ const PLANNED = {
 
 const EXTENSIONS = {
   'SPEC-007': [], 'SPEC-008': ['SPEC-007'], 'SPEC-009': ['SPEC-008'], 'SPEC-010': ['SPEC-009'], 'SPEC-011': ['SPEC-010'],
-  'SPEC-012': ['SPEC-011'], 'SPEC-013': ['SPEC-011'], 'SPEC-014': ['SPEC-011', 'SPEC-013'], 'SPEC-015': ['SPEC-012', 'SPEC-013', 'SPEC-014'],
+  'SPEC-012': ['SPEC-011'], 'SPEC-013': ['SPEC-011'], 'SPEC-014': ['SPEC-011', 'SPEC-013'], 'SPEC-015': ['SPEC-012', 'SPEC-013', 'SPEC-014', 'SPEC-026'],
   'SPEC-016': ['SPEC-011'], 'SPEC-017': ['SPEC-016'],
-  'SPEC-018': ['SPEC-001', 'SPEC-010'], 'SPEC-019': ['SPEC-011'], 'SPEC-020': ['SPEC-018', 'SPEC-019'], 'SPEC-021': ['SPEC-019'],
+  'SPEC-018': ['SPEC-001', 'SPEC-010', 'SPEC-026'], 'SPEC-019': ['SPEC-011'], 'SPEC-020': ['SPEC-018', 'SPEC-019'], 'SPEC-021': ['SPEC-019'],
   'SPEC-022': ['SPEC-015'], 'SPEC-023': ['SPEC-015'], 'SPEC-024': ['SPEC-020', 'SPEC-021'], 'SPEC-025': ['SPEC-024'],
+  'SPEC-026': ['SPEC-011'], 'SPEC-027': ['SPEC-026'],
 };
 
 test('every spec parses and the goal graph is valid', async () => {
   const specs = await index();
   const goal = await loadGoal(root, 'specs/GOAL.json');
   validateGraph(specs, goal);
-  const baseline = Array.from({ length: 25 }, (_, i) => `SPEC-${String(i + 1).padStart(3, '0')}`);
+  const baseline = Array.from({ length: 27 }, (_, i) => `SPEC-${String(i + 1).padStart(3, '0')}`);
   for (const id of baseline) assert.ok(goal.specs.includes(id), `the goal still lists ${id}`);
   assert.equal(goal.id, 'GOAL-bootstrap');
   assert.ok((goal.budget?.max_tokens ?? 0) > 0 && (goal.budget?.max_usd ?? 0) > 0, 'the goal has a positive budget');

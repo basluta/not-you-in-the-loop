@@ -108,6 +108,11 @@ Every strategy is opt-in and stated by the owner; nyitl never infers one.
 - **REQ-000-63** THE SYSTEM SHALL resolve each spec's strategy from the CLI, the spec and the configuration, and SHALL record it in every receipt. [SPEC-024]
 - **REQ-000-64** THE SYSTEM SHALL report, from its receipts, what each strategy cost and delivered, without recommending one. [SPEC-025]
 
+### 10. External memory
+
+- **REQ-000-65** THE SYSTEM SHALL let plugins add read-only reference sections to every agent prompt, recording their sources in receipts and closure commits and tripping the tamper breaker when they change during a run. [SPEC-026]
+- **REQ-000-66** WHERE external memory repositories are configured, THE SYSTEM SHALL refresh them at the start of every run and give every agent an index of them, never letting an agent change them. [SPEC-027]
+
 ## Design coverage
 
 | Design section | Requirements |

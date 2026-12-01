@@ -74,6 +74,7 @@ The hand-built bootstrap core (loop, gates, goal runner, pause and resume, human
 | SPEC-012…015 | Intake bundles: drawings and documents, client approval, read-only planner |
 | SPEC-016…017 | Seeded persona generation and variance with a temperature |
 | SPEC-018…025 | Orchestration strategies, all opt-in: auditor lenses, attempt workspaces, best-of-N, parallel lanes, planner council, verbatim brief, per-spec strategy, strategy report |
+| SPEC-026…027 | External memory: online repositories refreshed at every run and offered to every agent as read-only reference |
 
 ## License
 

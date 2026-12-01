@@ -205,7 +205,7 @@ It then groups rounds by strategy signature and prints, per group, the number of
 
 | Spec | Title | Depends on |
 |---|---|---|
-| SPEC-018 | Auditor lenses | SPEC-001, SPEC-010 |
+| SPEC-018 | Auditor lenses | SPEC-001, SPEC-010, SPEC-026 (external memory design, section 5) |
 | SPEC-019 | Attempt workspaces | SPEC-011 |
 | SPEC-020 | Best-of-N iterations | SPEC-018, SPEC-019 |
 | SPEC-021 | Parallel lanes for independent specs | SPEC-019 |
