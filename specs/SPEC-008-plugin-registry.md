@@ -46,7 +46,7 @@ Design: `docs/superpowers/specs/2026-11-24-plugin-extension-system-design.md`, s
 - **REQ-008-12** THE SYSTEM SHALL select the compressor named in `config.compressors.log` and `config.compressors.diff`, or else the last registered compressor that implements the method, or else `null`, and SHALL raise a ConfigError when a named compressor is not registered or does not implement the method.
 - **REQ-008-13** IF loading fails after some plugins were loaded, the decision and compressor checks included, THEN THE SYSTEM SHALL await the teardowns of the loaded plugins, in reverse load order, keep going when one throws, and then raise the original error.
 - **REQ-008-14** THE SYSTEM SHALL treat a function returned by a plugin's `setup` as its teardown, ignoring any other returned value, and the runtime's `dispose()` SHALL await every teardown once, even when called again or concurrently, in reverse load order, keep going when one throws or rejects, and resolve.
-- **REQ-008-15** IF a loaded plugin is not an object with a non-empty string `name` and a `setup` function, or registers a hook other than `beforeIteration`, `afterGates`, `onBreaker`, `onSpecBuilt` and `onSpecVerified`, THEN THE SYSTEM SHALL raise a ConfigError.
+- **REQ-008-15** IF a loaded plugin is not an object with a string `name` that is not blank and a `setup` function, or registers a hook other than `beforeIteration`, `afterGates`, `onBreaker`, `onSpecBuilt` and `onSpecVerified`, THEN THE SYSTEM SHALL raise a ConfigError.
 - **REQ-008-16** IF a plugin's factory or `setup` throws, THEN THE SYSTEM SHALL raise a ConfigError naming the plugin, with the thrown error as its cause.
 
 ## Human verification

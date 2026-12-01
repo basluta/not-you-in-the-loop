@@ -123,10 +123,16 @@ test('REQ-008-01 the core exports loadPlugins and a registry whose snapshot hold
   assert.deepEqual(snap.stallDetectors.map((/** @type {any} */ x) => x.name), ['osc']);
   assert.deepEqual(snap.hooks.afterGates, [hook]);
   registry.registerAdapter('after', factory);
+  registry.registerDecisionProvider('after', provider('after'));
   registry.registerGate(gate('later'));
+  registry.registerCompressor(compressor('later', { diff: true }));
+  registry.registerStallDetector({ name: 'later', assess: async () => ({ stalled: false, reason: '' }) });
   registry.registerHook('afterGates', () => {});
   assert.equal(snap.adapters.after, undefined, 'a snapshot does not change');
+  assert.equal(snap.decisionProviders.after, undefined);
   assert.equal(snap.gates.length, 1);
+  assert.equal(snap.compressors.length, 1);
+  assert.equal(snap.stallDetectors.length, 1);
   assert.equal(snap.hooks.afterGates.length, 1);
 });
 
@@ -229,6 +235,9 @@ test('REQ-008-07 each load imports a fresh module, accepts a factory default exp
       'tools/fresh.mjs': `globalThis.__spec008imports = (globalThis.__spec008imports ?? 0) + 1;
 export default () => ({ name: 'fresh', apiVersion: 1, async setup(registry, options) { await new Promise((r) => setTimeout(r, 20)); globalThis.__spec008options.push(options); registry.registerAdapter('late', () => ({})); } });
 `,
+      'tools/fast.mjs': `globalThis.__spec008fast = (globalThis.__spec008fast ?? 0) + 1;
+export default { name: 'fast', apiVersion: 1, setup() {} };
+`,
     },
     async ({ load }) => {
       try {
@@ -242,9 +251,14 @@ export default () => ({ name: 'fresh', apiVersion: 1, async setup(registry, opti
         const seen = [];
         await withRuntime(load([inline('p', (_r, options) => { seen.push(options); })]), () => {});
         assert.deepEqual(seen, [{}], 'an inline plugin gets {}');
+        g.__spec008fast = 0;
+        const runtimes = await Promise.all([load(['./tools/fast.mjs']), load(['./tools/fast.mjs'])]);
+        await Promise.all(runtimes.map((runtime) => runtime.dispose()));
+        assert.equal(g.__spec008fast, 2, 'two loads in the same millisecond still import twice');
       } finally {
         delete g.__spec008imports;
         delete g.__spec008options;
+        delete g.__spec008fast;
       }
     },
   ));
@@ -274,6 +288,7 @@ test('REQ-008-09 only a missing file or a failed import of an optional plugin be
       'tools/ok.mjs': pluginModule('ok', `registry.registerAdapter('ok', () => ({}));`),
       'tools/v2.mjs': `export default { name: 'v2', apiVersion: 2, setup() {} };\n`,
       'tools/throws.mjs': `export default { name: 'throws', apiVersion: 1, setup() { throw new Error('setup broke'); } };\n`,
+      'tools/factory-throws.mjs': `export default () => { throw new Error('factory broke'); };\n`,
     },
     async ({ load }) => {
       await withRuntime(
@@ -290,6 +305,7 @@ test('REQ-008-09 only a missing file or a failed import of an optional plugin be
       await assert.rejects(load([{ module: 'bare-pkg', optional: true }]), ConfigError, 'optional never hides a bare specifier');
       await assert.rejects(load([{ module: './tools/v2.mjs', optional: true }]), ConfigError, 'optional never hides a wrong apiVersion');
       await assert.rejects(load([{ module: './tools/throws.mjs', optional: true }]), ConfigError, 'optional never hides a failing setup');
+      await assert.rejects(load([{ module: './tools/factory-throws.mjs', optional: true }]), ConfigError, 'optional never hides a throwing factory');
     },
   ));
 
@@ -302,8 +318,9 @@ test('REQ-008-10 the runtime exposes what the plugins declared in nyitl.config.m
          registry.registerGate({ name: 'lint', run: async () => ({ status: 'pass' }) });
          registry.registerGate({ name: 'screen', phase: 'pre-auditor', run: async () => ({ status: 'pass' }) });
          registry.registerCompressor({ name: 'short', compressLog: async () => ({ output: '' }), sliceDiff: async () => ({ diff: '' }) });
-         registry.registerDecisionProvider('sys1', { name: 'sys1', marker: 'decider', evaluate: async () => ({ answers: {}, usage: null, latencyMs: 0 }) });
          registry.registerDecisionProvider('other', { name: 'other', marker: 'other', evaluate: async () => ({ answers: {}, usage: null, latencyMs: 0 }) });
+         registry.registerDecisionProvider('sys1', { name: 'sys1', marker: 'decider', evaluate: async () => ({ answers: {}, usage: null, latencyMs: 0 }) });
+         registry.registerDecisionProvider('last', { name: 'last', marker: 'last', evaluate: async () => ({ answers: {}, usage: null, latencyMs: 0 }) });
          registry.registerStallDetector({ name: 'osc', assess: async () => ({ stalled: false, reason: '' }) });
          registry.registerHook('afterGates', () => 'all-1');
          registry.registerHook('afterGates', () => 'all-2');`,
@@ -334,8 +351,12 @@ test('REQ-008-10 the runtime exposes what the plugins declared in nyitl.config.m
       assert.deepEqual(runtime.hooks.beforeIteration, []);
       assert.deepEqual(runtime.warnings, []);
     });
-    await withRuntime(loadPlugins({ ...config, decision: null }, opts), (runtime) => {
+    await withRuntime(loadPlugins({ ...config, decision: null }, { repoRoot: repo.dir }), (runtime) => {
       assert.equal(runtime.decision, null, 'registered providers stay inactive while config.decision is not set');
+      assert.equal(typeof runtime.adapters.echo, 'function', 'plugins load without a signal');
+    });
+    await withRuntime(loadPlugins({ ...config, decision: { provider: 'other' } }, opts), (runtime) => {
+      assert.equal(runtime.decision.marker, 'other');
     });
     await withRuntime(loadPlugins({ ...config, plugins: [], decision: null }, { repoRoot: repo.dir }), (runtime) => {
       assert.deepEqual({ ...runtime.adapters }, {});
@@ -374,6 +395,14 @@ test('REQ-008-12 the named compressor wins, else the last that implements the me
       assert.equal(runtime.compressors.log.name, 'A');
       assert.equal(runtime.compressors.diff.name, 'C', 'the other method still falls back');
     });
+    await withRuntime(load([inline('p', (r) => r.registerCompressor(compressor('A', { log: true })))]), (runtime) => {
+      assert.equal(runtime.compressors.log.name, 'A');
+      assert.equal(runtime.compressors.diff, null, 'no compressor implements sliceDiff');
+    });
+    await withRuntime(load([inline('p', (r) => r.registerCompressor(compressor('C', { diff: true })))]), (runtime) => {
+      assert.equal(runtime.compressors.log, null, 'no compressor implements compressLog');
+      assert.equal(runtime.compressors.diff.name, 'C');
+    });
     await assert.rejects(load(three, { compressors: { log: 'C' } }), ConfigError, 'C has no compressLog');
     await assert.rejects(load(three, { compressors: { diff: 'A' } }), ConfigError, 'A has no sliceDiff');
     await assert.rejects(load(three, { compressors: { log: 'missing' } }), ConfigError, 'missing is not registered');
@@ -407,8 +436,10 @@ test('REQ-008-14 dispose awaits every teardown once, newest first, past failing 
       inline('fourth', async () => async () => { await sleep(15); torn.push('fourth'); }),
       inline('plain', () => ({ notATeardown: true })),
     ]);
-    await Promise.all([runtime.dispose(), runtime.dispose()]);
-    assert.deepEqual(torn, ['fourth', 'third', 'second', 'first']);
+    const firstCall = runtime.dispose();
+    await runtime.dispose();
+    assert.deepEqual(torn, ['fourth', 'third', 'second', 'first'], 'a concurrent call resolves only after every teardown');
+    await firstCall;
     await runtime.dispose();
     assert.deepEqual(torn, ['fourth', 'third', 'second', 'first'], 'once');
   }));
@@ -420,13 +451,14 @@ test('REQ-008-15 a loaded plugin must be { name, setup } and register only known
       'tools/null.mjs': 'export default null;\n',
       'tools/nameless.mjs': 'export default { apiVersion: 1, setup() {} };\n',
       'tools/bad-name.mjs': 'export default { name: 123, setup() {} };\n',
-      'tools/empty-name.mjs': `export default { name: '  ', setup() {} };\n`,
+      'tools/empty-name.mjs': `export default { name: '', setup() {} };\n`,
+      'tools/blank-name.mjs': `export default { name: '  ', setup() {} };\n`,
       'tools/setupless.mjs': `export default { name: 'setupless', apiVersion: 1 };\n`,
       'tools/bad-setup.mjs': `export default { name: 'bad-setup', setup: 123 };\n`,
       'tools/factory-bad.mjs': 'export default () => 42;\n',
     },
     async ({ load }) => {
-      for (const file of ['number', 'null', 'nameless', 'bad-name', 'empty-name', 'setupless', 'bad-setup', 'factory-bad']) {
+      for (const file of ['number', 'null', 'nameless', 'bad-name', 'empty-name', 'blank-name', 'setupless', 'bad-setup', 'factory-bad']) {
         await assert.rejects(load([`./tools/${file}.mjs`]), ConfigError, file);
       }
       for (const hook of ['onLunch', 'toString', 'constructor']) {
