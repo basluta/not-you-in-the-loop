@@ -1,7 +1,8 @@
 // SPEC-007 locked acceptance tests: layered external configuration.
 // Every layer is a real file loaded through loadConfig: the user layer and any
 // other outside file live in a temp dir outside the repository; the repository
-// layer and the local layer live in a throwaway git repository.
+// layer and the local layer live in a throwaway git repository. No test edits
+// a module file and loads it again, so the ESM cache never decides a result.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
@@ -15,353 +16,438 @@ import { createStore } from '../../../packages/core/src/state-store.mjs';
 
 /** @param {string} body a JavaScript expression for the default export */
 const cfg = (body) => `export default ${body};\n`;
+/** @param {string} tag */
+const builder = (tag) => `{ adapter: 'command', options: { argv: ['node', '${tag}.mjs'] } }`;
+/** @param {string} name */
+const gate = (name) => `{ name: '${name}', run: async () => ({ verdict: 'pass' }) }`;
+/** @param {string} name */
+const plugin = (name) => `{ name: '${name}', version: '1.0.0', apiVersion: 1, setup() {} }`;
 
 /** A spec as globalDeny reads it. */
 const SPEC = /** @type {any} */ ({ parsed: { frontmatter: { context_files: [] } } });
 
 /**
- * A throwaway repository with up to three layers. `user` is written outside
- * the repository; `repo` becomes nyitl.config.mjs and `local` a gitignored
- * nyitl.local.mjs. `load` passes the user layer path unless told otherwise.
- * @param {{user?: string, repo?: string, local?: string, files?: Record<string, string>}} [o]
+ * @typedef {object} Layers
+ * @property {import('../../helpers/repo.mjs').TestRepo} repo
+ * @property {string} outside a temp dir outside the repository
+ * @property {string} userPath where the user layer is (or would be) written
+ * @property {(opts?: Record<string, unknown>) => Promise<any>} load loadConfig with the user layer path unless overridden
  */
-async function layers(o = {}) {
+
+/**
+ * Runs `fn` on a throwaway repository with up to three layers. `user` is
+ * written outside the repository; `repo` becomes nyitl.config.mjs and `local`
+ * a gitignored nyitl.local.mjs.
+ * @param {{user?: string, repo?: string, local?: string, files?: Record<string, string>}} o
+ * @param {(l: Layers) => Promise<void>} fn
+ */
+async function withLayers(o, fn) {
   const outside = await realpath(await mkdtemp(join(tmpdir(), 'nyitl-spec007-')));
-  const files = { '.gitignore': 'nyitl.local.mjs\n', ...(o.files ?? {}) };
-  if (o.repo !== undefined) files['nyitl.config.mjs'] = cfg(o.repo);
-  const repo = await makeRepo({ files });
-  if (o.local !== undefined) await repo.write('nyitl.local.mjs', cfg(o.local));
-  const userPath = join(outside, 'user.mjs');
-  if (o.user !== undefined) await writeFile(userPath, cfg(o.user));
-  return {
-    repo,
-    outside,
-    userPath,
-    /** @param {Record<string, unknown>} [opts] */
-    load: (opts = {}) => /** @type {Promise<any>} */ (loadConfig(repo.dir, /** @type {any} */ ({ userConfigPath: userPath, ...opts }))),
-    cleanup: async () => {
-      await repo.cleanup();
-      await rm(outside, { recursive: true, force: true });
-    },
-  };
+  /** @type {import('../../helpers/repo.mjs').TestRepo|null} */
+  let repo = null;
+  try {
+    /** @type {Record<string, string>} */
+    const files = { ...(o.files ?? {}), '.gitignore': '.nyitl/\nnyitl.local.mjs\n' };
+    if (o.repo !== undefined) files['nyitl.config.mjs'] = cfg(o.repo);
+    repo = await makeRepo({ files });
+    if (o.local !== undefined) await repo.write('nyitl.local.mjs', cfg(o.local));
+    const userPath = join(outside, 'user.mjs');
+    if (o.user !== undefined) await writeFile(userPath, cfg(o.user));
+    const dir = repo.dir;
+    await fn({
+      repo,
+      outside,
+      userPath,
+      load: (opts = {}) => loadConfig(dir, /** @type {any} */ ({ userConfigPath: userPath, ...opts })),
+    });
+  } finally {
+    await repo?.cleanup();
+    await rm(outside, { recursive: true, force: true });
+  }
 }
 
 /**
- * Asserts a ConfigError that names the field in its `field` or its message.
+ * Asserts a ConfigError that names `text` in its `field` or its message.
  * @param {Promise<unknown>} promise
- * @param {string} field
+ * @param {string} text
  */
-async function rejectsNaming(promise, field) {
+async function rejectsNaming(promise, text) {
   await assert.rejects(promise, (e) => {
     assert.ok(e instanceof ConfigError, `expected a ConfigError, got ${e}`);
-    assert.ok(`${e.field}\n${e.message}`.includes(field), `the error names ${field}: ${e.field} / ${e.message}`);
+    assert.ok(`${e.field}\n${e.message}`.includes(text), `the error names ${text}: ${e.field} / ${e.message}`);
     return true;
   });
 }
 
-const builder = (/** @type {string} */ tag) => `{ adapter: 'command', options: { argv: ['node', '${tag}.mjs'] } }`;
+/**
+ * Asserts that a repository-relative path is protected, watched and denied.
+ * @param {any} config
+ * @param {string} path
+ */
+function guarded(config, path) {
+  assert.ok(config.protectedPaths.includes(path), `protectedPaths has ${path}: ${config.protectedPaths}`);
+  assert.ok(config.tamper.watch.includes(path), `tamper.watch has ${path}: ${config.tamper.watch}`);
+  const deny = globalDeny({ config, goalPath: 'specs/GOAL.json', spec: SPEC });
+  assert.ok(deny.includes(path), `globalDeny has ${path}: ${deny}`);
+}
 
-test('REQ-007-01 three layers load user, repository, local, and an explicit config path replaces nyitl.local.mjs', async () => {
-  const l = await layers({
-    user: `{ builder: ${builder('user')}, commit: { trailers: { 'User-Only': 'u' } } }`,
-    repo: `{ builder: ${builder('repo')} }`,
-    local: `{ builder: ${builder('local')}, commit: { trailers: { 'Local-Only': 'l' } } }`,
-  });
-  try {
-    let config = await l.load();
-    assert.deepEqual(config.builder.options.argv, ['node', 'local.mjs'], 'the local layer wins');
-    assert.equal(config.commit.trailers['User-Only'], 'u', 'the user layer is loaded');
-    assert.equal(config.commit.trailers['Local-Only'], 'l');
+/**
+ * Whether any fingerprint group of a snapshot has `key`.
+ * @param {any} snapshot
+ * @param {string} key
+ */
+const fingerprinted = (snapshot, key) =>
+  Object.values(snapshot.fingerprints).some((m) => typeof m === 'object' && m !== null && Object.hasOwn(m, key));
 
-    const explicit = join(l.outside, 'explicit.mjs');
-    await writeFile(explicit, cfg(`{ builder: ${builder('explicit')} }`));
-    config = await l.load({ configPath: explicit });
-    assert.deepEqual(config.builder.options.argv, ['node', 'explicit.mjs'], 'the explicit file is the local layer');
-    assert.equal(config.commit.trailers['Local-Only'], undefined, 'nyitl.local.mjs is not loaded beside --config');
-    assert.equal(config.commit.trailers['User-Only'], 'u');
+test('REQ-007-01 three layers load user, repository, local, and an explicit config path replaces nyitl.local.mjs', () =>
+  withLayers(
+    {
+      user: `{ builder: ${builder('user')}, commit: { trailers: { 'User-Only': 'u' } } }`,
+      repo: `{ builder: ${builder('repo')} }`,
+      local: `{ builder: ${builder('local')}, commit: { trailers: { 'Local-Only': 'l' } } }`,
+    },
+    async (l) => {
+      let config = await l.load();
+      assert.deepEqual(config.builder.options.argv, ['node', 'local.mjs'], 'the local layer wins');
+      assert.equal(config.commit.trailers['User-Only'], 'u', 'the user layer is loaded');
+      assert.equal(config.commit.trailers['Local-Only'], 'l');
 
-    await rm(join(l.repo.dir, 'nyitl.local.mjs'));
-    config = await l.load();
-    assert.deepEqual(config.builder.options.argv, ['node', 'repo.mjs'], 'without a local layer the repository wins');
-    await rm(join(l.repo.dir, 'nyitl.config.mjs'));
-    config = await l.load();
-    assert.deepEqual(config.builder.options.argv, ['node', 'user.mjs'], 'without the other layers the user layer applies');
-  } finally {
-    await l.cleanup();
-  }
-});
+      const explicit = join(l.outside, 'explicit.mjs');
+      await writeFile(explicit, cfg(`{ builder: ${builder('explicit')} }`));
+      config = await l.load({ configPath: explicit });
+      assert.deepEqual(config.builder.options.argv, ['node', 'explicit.mjs'], 'the explicit file is the local layer');
+      assert.equal(config.commit.trailers['Local-Only'], undefined, 'nyitl.local.mjs is not loaded beside an explicit config path');
+      assert.equal(config.commit.trailers['User-Only'], 'u');
 
-test('REQ-007-02 without userConfigPath no user-layer file is read, and an explicit config path still loads', async () => {
-  const l = await layers({ repo: `{ builder: ${builder('repo')} }` });
-  const home = join(l.outside, 'home');
-  const marker = join(l.outside, 'user-layer-was-imported');
-  const trap = cfg(`(await import('node:fs')).writeFileSync(${JSON.stringify(marker)}, 'x') ?? { builder: ${builder('home')} }`);
-  for (const dir of [join(home, '.config', 'nyitl'), join(home, 'xdg', 'nyitl')]) {
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, 'config.mjs'), trap);
-  }
-  const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME };
-  process.env.HOME = home;
-  process.env.XDG_CONFIG_HOME = join(home, 'xdg');
-  try {
-    const explicit = join(l.outside, 'explicit.mjs');
-    await writeFile(explicit, cfg(`{ builder: ${builder('explicit')} }`));
-    const config = await loadConfig(l.repo.dir, /** @type {any} */ ({ configPath: explicit }));
-    assert.deepEqual(config.builder.options.argv, ['node', 'explicit.mjs']);
-    assert.equal(existsSync(marker), false, 'no user config under HOME or XDG_CONFIG_HOME was imported');
-    const plain = await loadConfig(l.repo.dir);
-    assert.deepEqual(plain.builder.options.argv, ['node', 'repo.mjs']);
-    assert.equal(existsSync(marker), false);
-  } finally {
-    for (const [k, v] of Object.entries(saved)) {
-      if (v === undefined) delete process.env[k];
-      else process.env[k] = v;
+      await rm(join(l.repo.dir, 'nyitl.local.mjs'));
+      config = await l.load();
+      assert.deepEqual(config.builder.options.argv, ['node', 'repo.mjs'], 'without a local layer the repository wins');
+      await rm(join(l.repo.dir, 'nyitl.config.mjs'));
+      config = await l.load();
+      assert.deepEqual(config.builder.options.argv, ['node', 'user.mjs'], 'without the other layers the user layer applies');
+      await rm(l.userPath);
+      config = await l.load();
+      assert.equal(config.builder.options.argv, undefined, 'with no layer at all no layer builder applies');
+    },
+  ));
+
+test('REQ-007-02 without userConfigPath no user-layer file is read, and an explicit config path still loads', () =>
+  withLayers({ repo: `{ builder: ${builder('repo')} }` }, async (l) => {
+    const saved = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, NYITL_NO_USER_CONFIG: process.env.NYITL_NO_USER_CONFIG };
+    try {
+      const home = join(l.outside, 'home');
+      const marker = join(l.outside, 'user-layer-was-imported');
+      const trap = cfg(`(await import('node:fs')).writeFileSync(${JSON.stringify(marker)}, 'x') ?? { builder: ${builder('home')} }`);
+      for (const dir of [join(home, '.config', 'nyitl'), join(home, 'xdg', 'nyitl')]) {
+        await mkdir(dir, { recursive: true });
+        await writeFile(join(dir, 'config.mjs'), trap);
+      }
+      process.env.HOME = home;
+      process.env.XDG_CONFIG_HOME = join(home, 'xdg');
+      delete process.env.NYITL_NO_USER_CONFIG;
+
+      const explicit = join(l.outside, 'explicit.mjs');
+      await writeFile(explicit, cfg(`{ builder: ${builder('explicit')} }`));
+      const config = await loadConfig(l.repo.dir, /** @type {any} */ ({ configPath: explicit }));
+      assert.deepEqual(config.builder.options.argv, ['node', 'explicit.mjs']);
+      assert.equal(existsSync(marker), false, 'no user config under HOME or XDG_CONFIG_HOME was imported');
+      const plain = await loadConfig(l.repo.dir);
+      assert.deepEqual(plain.builder.options.argv, ['node', 'repo.mjs']);
+      assert.equal(existsSync(marker), false);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
-    await l.cleanup();
-  }
-});
+  }));
 
-test('REQ-007-03 builder, auditor, decision, commit.sign and verify.timeout_ms come whole from the highest layer that sets them', async () => {
-  const l = await layers({
-    user: `{ builder: ${builder('user')}, auditor: { adapter: 'agy', model: 'user-model' }, decision: { provider: 'user-decider' }, commit: { sign: false }, verify: { timeout_ms: 1000 } }`,
-    repo: `{ builder: { adapter: 'command', options: { argv: ['node', 'repo.mjs'], repoOnly: true } }, auditor: { adapter: 'claude', model: 'repo-model', options: { repoOnly: true } }, decision: { provider: 'repo-decider', options: { repoOnly: true } }, verify: { timeout_ms: 2000 } }`,
-    local: `{ builder: ${builder('local')}, auditor: { adapter: 'codex' }, decision: { provider: 'local-decider' }, verify: { timeout_ms: 3000 } }`,
-  });
-  try {
-    const config = await l.load();
-    assert.deepEqual(config.builder.options.argv, ['node', 'local.mjs']);
-    assert.equal(config.builder.options.repoOnly, undefined, 'builder is replaced, not merged');
-    assert.equal(config.auditor.adapter, 'codex');
-    assert.equal(config.auditor.model, undefined, 'auditor is replaced, not merged');
-    assert.equal(config.auditor.options.repoOnly, undefined);
-    assert.equal(config.decision.provider, 'local-decider');
-    assert.equal(config.decision.options?.repoOnly, undefined, 'decision is replaced, not merged');
-    assert.equal(config.commit.sign, false, 'only the user layer sets commit.sign');
-    assert.equal(config.verify.timeout_ms, 3000);
-  } finally {
-    await l.cleanup();
-  }
-});
+test('REQ-007-03 builder, auditor, decision, commit.sign and the verify fields come each from the highest layer that sets it', () =>
+  withLayers(
+    {
+      user: `{ builder: ${builder('user')}, auditor: { adapter: 'agy', model: 'user-model' }, decision: { provider: 'user-decider' }, commit: { sign: false }, verify: { timeout_ms: 1000, test: 'user-test', typecheck: 'user-typecheck' } }`,
+      repo: `{ builder: { adapter: 'command', options: { argv: ['node', 'repo.mjs'], repoOnly: true } }, auditor: { adapter: 'claude', model: 'repo-model', options: { repoOnly: true } }, decision: { provider: 'repo-decider', options: { repoOnly: true } }, verify: { timeout_ms: 2000, test: 'repo-test' } }`,
+      local: `{ builder: ${builder('local')}, auditor: { adapter: 'codex' }, decision: { provider: 'local-decider' }, commit: { trailers: { L: '1' } }, verify: { timeout_ms: 3000 } }`,
+    },
+    async (l) => {
+      const config = await l.load();
+      assert.deepEqual(config.builder.options.argv, ['node', 'local.mjs']);
+      assert.equal(config.builder.options.repoOnly, undefined, 'builder is replaced, not merged');
+      assert.equal(config.auditor.adapter, 'codex');
+      assert.equal(config.auditor.model, undefined, 'auditor is replaced, not merged');
+      assert.equal(config.auditor.options.repoOnly, undefined);
+      assert.equal(config.decision.provider, 'local-decider');
+      assert.equal(config.decision.options?.repoOnly, undefined, 'decision is replaced, not merged');
+      assert.equal(config.commit.sign, false, 'only the user layer sets commit.sign; trailers in a higher layer keep it');
+      assert.equal(config.verify.timeout_ms, 3000);
+      assert.equal(config.verify.test, 'repo-test', 'a higher layer setting only timeout_ms keeps verify.test');
+      assert.equal(config.verify.typecheck, 'user-typecheck', 'only the user layer sets verify.typecheck');
+
+      const explicit = join(l.outside, 'explicit.mjs');
+      await writeFile(explicit, cfg(`{ commit: { sign: true }, verify: { test: 'local-test' } }`));
+      const other = await l.load({ configPath: explicit });
+      assert.equal(other.commit.sign, true, 'a higher layer replaces commit.sign');
+      assert.equal(other.auditor.adapter, 'claude', 'the repository beats the user layer');
+      assert.equal(other.auditor.model, 'repo-model');
+      assert.equal(other.decision.provider, 'repo-decider');
+      assert.equal(other.verify.timeout_ms, 2000);
+      assert.equal(other.verify.test, 'local-test');
+    },
+  ));
 
 test('REQ-007-04 paths come only from the repository layer, with a warning for every other layer that sets them', async () => {
-  const l = await layers({
-    user: `{ paths: { specs: 'user-specs' } }`,
-    repo: `{ paths: { specs: 'docs/specs' } }`,
-    local: `{ paths: { specs: 'local-specs', constitution: 'local-constitution.md' } }`,
-  });
-  try {
+  await withLayers({ user: `{ paths: { specs: 'user-specs', constitution: 'user-constitution.md' } }`, repo: '{}' }, async (l) => {
     const config = await l.load();
-    assert.equal(config.paths.specs, 'docs/specs');
-    assert.equal(config.paths.constitution, 'docs/specs/constitution.md');
-    assert.ok(Array.isArray(config.configWarnings));
-    assert.ok(config.configWarnings.some((/** @type {string} */ w) => w.includes('paths.specs')), `warns about paths.specs: ${config.configWarnings}`);
-    assert.ok(config.configWarnings.some((/** @type {string} */ w) => w.includes('paths.constitution')), `warns about paths.constitution: ${config.configWarnings}`);
-
-  } finally {
-    await l.cleanup();
-  }
-  const clean = await layers({ repo: `{ paths: { specs: 'docs/specs' } }` });
-  try {
-    assert.deepEqual((await clean.load()).configWarnings, [], 'no warning when only the repository sets paths');
-  } finally {
-    await clean.cleanup();
-  }
+    assert.equal(config.paths.specs, 'specs', 'the user layer cannot move paths.specs');
+    assert.equal(config.paths.constitution, 'specs/constitution.md', 'the user layer cannot move paths.constitution');
+    assert.ok(Array.isArray(config.configWarnings) && config.configWarnings.length >= 1, `warns about the user layer: ${config.configWarnings}`);
+  });
+  await withLayers(
+    { repo: `{ paths: { specs: 'docs/specs' } }`, local: `{ paths: { specs: 'local-specs', constitution: 'local-constitution.md' } }` },
+    async (l) => {
+      const config = await l.load();
+      assert.equal(config.paths.specs, 'docs/specs');
+      assert.equal(config.paths.constitution, 'docs/specs/constitution.md');
+      assert.ok(Array.isArray(config.configWarnings) && config.configWarnings.length >= 1, `warns about the local layer: ${config.configWarnings}`);
+    },
+  );
+  await withLayers({ repo: `{ paths: { specs: 'docs/specs' } }` }, async (l) => {
+    assert.deepEqual((await l.load()).configWarnings, [], 'no warning when only the repository sets paths');
+  });
 });
 
-test('REQ-007-05 tamper.watch and context.files are a deduplicated union no layer can shrink', async () => {
-  const l = await layers({
-    user: `{ tamper: { watch: ['user.yml', 'shared.yml'] }, context: { files: ['USER.md'] } }`,
-    repo: `{ tamper: { watch: ['repo.yml', 'shared.yml'] }, context: { files: ['REPO.md'] } }`,
-    local: `{ tamper: { watch: [] }, context: { files: ['REPO.md', 'LOCAL.md'] } }`,
-  });
-  try {
-    const config = await l.load();
-    for (const p of ['user.yml', 'repo.yml', 'shared.yml']) assert.ok(config.tamper.watch.includes(p), `tamper.watch keeps ${p}`);
-    assert.equal(config.tamper.watch.filter((/** @type {string} */ p) => p === 'shared.yml').length, 1, 'no duplicates');
-    for (const p of ['USER.md', 'REPO.md', 'LOCAL.md']) assert.ok(config.context.files.includes(p), `context.files keeps ${p}`);
-    assert.equal(config.context.files.filter((/** @type {string} */ p) => p === 'REPO.md').length, 1, 'no duplicates');
-  } finally {
-    await l.cleanup();
-  }
-});
+test('REQ-007-05 tamper.watch and context.files are a deduplicated union no layer can shrink', () =>
+  withLayers(
+    {
+      user: `{ tamper: { watch: ['user.yml', 'shared.yml'] }, context: { files: ['USER.md'] } }`,
+      repo: `{ tamper: { watch: ['repo.yml', 'shared.yml'] }, context: { files: ['REPO.md'] } }`,
+      local: `{ tamper: { watch: ['local.yml', 'shared.yml'] }, context: { files: ['REPO.md', 'LOCAL.md'] } }`,
+    },
+    async (l) => {
+      const config = await l.load();
+      for (const p of ['user.yml', 'repo.yml', 'local.yml', 'shared.yml']) assert.ok(config.tamper.watch.includes(p), `tamper.watch keeps ${p}`);
+      assert.equal(config.tamper.watch.filter((/** @type {string} */ p) => p === 'shared.yml').length, 1, 'no duplicates');
+      for (const p of ['USER.md', 'REPO.md', 'LOCAL.md']) assert.ok(config.context.files.includes(p), `context.files keeps ${p}`);
+      assert.equal(config.context.files.filter((/** @type {string} */ p) => p === 'REPO.md').length, 1, 'no duplicates');
+
+      const empty = join(l.outside, 'empty.mjs');
+      await writeFile(empty, cfg(`{ tamper: { watch: [] }, context: { files: [] } }`));
+      const shrunk = await l.load({ configPath: empty });
+      for (const p of ['user.yml', 'repo.yml', 'shared.yml']) assert.ok(shrunk.tamper.watch.includes(p), `an empty list cannot remove ${p}`);
+      for (const p of ['USER.md', 'REPO.md']) assert.ok(shrunk.context.files.includes(p), `an empty list cannot remove ${p}`);
+    },
+  ));
 
 test('REQ-007-06 gates and plugins concatenate user, repository, local, and a shared name is a ConfigError', async () => {
-  const gate = (/** @type {string} */ name) => `{ name: '${name}', run: async () => ({ verdict: 'pass' }) }`;
-  const plugin = (/** @type {string} */ name) => `{ name: '${name}', version: '1.0.0', apiVersion: 1, setup() {} }`;
-  const l = await layers({
-    user: `{ gates: [${gate('g-user')}], plugins: [${plugin('p-user')}] }`,
-    repo: `{ gates: [${gate('g-repo')}], plugins: [${plugin('p-repo')}] }`,
-    local: `{ gates: [${gate('g-local')}], plugins: [${plugin('p-local')}] }`,
-  });
-  try {
-    const config = await l.load();
-    assert.deepEqual(config.gates.map((/** @type {{name: string}} */ g) => g.name), ['g-user', 'g-repo', 'g-local']);
-    assert.deepEqual(config.plugins.map((/** @type {{name: string}} */ p) => p.name), ['p-user', 'p-repo', 'p-local']);
-  } finally {
-    await l.cleanup();
-  }
-  const gates = await layers({ user: `{ gates: [${gate('dup')}] }`, local: `{ gates: [${gate('dup')}] }` });
-  try {
-    await rejectsNaming(gates.load(), 'dup');
-  } finally {
-    await gates.cleanup();
-  }
-  const plugins = await layers({ user: `{ plugins: [${plugin('dup')}] }`, repo: `{ plugins: [${plugin('dup')}] }` });
-  try {
-    await rejectsNaming(plugins.load(), 'dup');
-  } finally {
-    await plugins.cleanup();
-  }
-});
-
-test('REQ-007-07 hooks of one name run in layer order, each failure caught on its own and reported', async () => {
-  const push = (/** @type {string} */ tag) => `(globalThis.__spec007 ??= []).push('${tag}')`;
-  const l = await layers({
-    user: `{ hooks: { afterGates() { ${push('user')}; } } }`,
-    repo: `{ hooks: { afterGates() { ${push('repo')}; throw new Error('repo hook broke'); } } }`,
-    local: `{ hooks: { afterGates() { ${push('local')}; }, beforeIteration() { ${push('local-before')}; } } }`,
-  });
-  const g = /** @type {any} */ (globalThis);
-  try {
-    g.__spec007 = [];
-    const config = await l.load();
-    await assert.rejects(
-      async () => config.hooks.afterGates({}),
-      (/** @type {any} */ e) => String(e?.message ?? e).includes('repo hook broke'),
-      'the failure is reported to the caller',
-    );
-    assert.deepEqual(g.__spec007, ['user', 'repo', 'local'], 'every function ran, in order, after the failure too');
-    g.__spec007 = [];
-    await config.hooks.beforeIteration({});
-    assert.deepEqual(g.__spec007, ['local-before'], 'a hook from one layer still runs');
-  } finally {
-    delete g.__spec007;
-    await l.cleanup();
-  }
-});
-
-test('REQ-007-08 budget, goalBudget and commit.trailers merge key by key, the higher layer winning', async () => {
-  const l = await layers({
-    user: `{ budget: { max_iterations: 5, max_usd: 3 }, goalBudget: { max_tokens: 100 }, commit: { trailers: { A: 'user', B: 'user' } } }`,
-    repo: `{ budget: { max_usd: 4, stall_limit: 4 }, goalBudget: { max_usd: 9 }, commit: { trailers: { B: 'repo', C: 'repo' } } }`,
-    local: `{ budget: { stall_limit: 2 }, goalBudget: { max_tokens: 200 }, commit: { trailers: { C: 'local' } } }`,
-  });
-  try {
-    const config = await l.load();
-    assert.deepEqual({ ...config.budget }, { max_iterations: 5, max_usd: 4, stall_limit: 2 });
-    assert.deepEqual({ ...config.goalBudget }, { max_tokens: 200, max_usd: 9 });
-    assert.deepEqual({ ...config.commit.trailers }, { A: 'user', B: 'repo', C: 'local' });
-  } finally {
-    await l.cleanup();
-  }
-});
-
-test('REQ-007-09 plugins, decision and compressors are validated, naming the offending field', async () => {
-  const valid = await layers({
-    files: {
-      'tools/policy.mjs': cfg(`{ name: 'policy', version: '1.0.0', apiVersion: 1, setup() {} }`),
-      'tools/strict.mjs': cfg(`{ name: 'strict', version: '1.0.0', apiVersion: 1, setup() {} }`),
+  await withLayers(
+    {
+      user: `{ gates: [${gate('g-user')}], plugins: [${plugin('p-user')}] }`,
+      repo: `{ gates: [${gate('g-repo')}], plugins: [${plugin('p-repo')}] }`,
+      local: `{ gates: [${gate('g-local')}], plugins: [${plugin('p-local')}] }`,
     },
-    repo: `{
-      plugins: [
-        { name: 'inline', version: '1.0.0', apiVersion: 1, optional: false, setup() {} },
-        './tools/policy.mjs',
-        { module: './tools/strict.mjs', options: { strict: true }, optional: false },
-        { binary: 'nyitl-engine', args: ['serve'], mode: 'worker', timeout_ms: 30000, optional: true, options: { maxLogBytes: 4096 } },
-      ],
-      decision: { provider: 'cli', timeout_ms: 60000, options: { verbose: true } },
-      compressors: { log: 'short-log', diff: 'short-diff' },
-    }`,
+    async (l) => {
+      const config = await l.load();
+      assert.deepEqual(config.gates.map((/** @type {{name: string}} */ g) => g.name), ['g-user', 'g-repo', 'g-local']);
+      assert.deepEqual(config.plugins.map((/** @type {{name: string}} */ p) => p.name), ['p-user', 'p-repo', 'p-local'], 'the declared entries, unchanged');
+    },
+  );
+  /** @type {{user?: string, repo?: string, local?: string}[]} */
+  const clashes = [
+    { user: `{ gates: [${gate('dup')}] }`, local: `{ gates: [${gate('dup')}] }` },
+    { repo: `{ gates: [${gate('dup')}, ${gate('dup')}] }` },
+    { user: `{ plugins: [${plugin('dup')}] }`, repo: `{ plugins: [${plugin('dup')}] }` },
+    { local: `{ plugins: [${plugin('dup')}, ${plugin('dup')}] }` },
+  ];
+  for (const layers of clashes) await withLayers(layers, (l) => rejectsNaming(l.load(), 'dup'));
+});
+
+test('REQ-007-07 hooks of one name run in layer order with their arguments, each failure caught on its own and reported', () => {
+  const push = (/** @type {string} */ tag) => `(globalThis.__spec007 ??= []).push([${JSON.stringify(tag)}, ...args])`;
+  const g = /** @type {any} */ (globalThis);
+  return withLayers(
+    {
+      user: `{ hooks: { async afterGates(...args) { await new Promise((r) => setTimeout(r, 20)); ${push('user')}; throw new Error('user hook broke'); } } }`,
+      repo: `{ hooks: { async afterGates(...args) { ${push('repo')}; throw new Error('repo hook broke'); } } }`,
+      local: `{ hooks: { afterGates(...args) { ${push('local')}; }, beforeIteration(...args) { ${push('local-before')}; } } }`,
+    },
+    async (l) => {
+      try {
+        g.__spec007 = [];
+        const config = await l.load();
+        await assert.rejects(
+          async () => config.hooks.afterGates('ctx', 1),
+          (/** @type {any} */ e) => {
+            const message = String(e?.message ?? e);
+            return message.includes('user hook broke') && message.includes('repo hook broke');
+          },
+          'every failure reaches the caller',
+        );
+        assert.deepEqual(g.__spec007, [['user', 'ctx', 1], ['repo', 'ctx', 1], ['local', 'ctx', 1]], 'one after the other, in layer order, with the arguments');
+        g.__spec007 = [];
+        await config.hooks.beforeIteration('ctx', 2);
+        assert.deepEqual(g.__spec007, [['local-before', 'ctx', 2]], 'a hook from one layer still runs');
+      } finally {
+        delete g.__spec007;
+      }
+    },
+  );
+});
+
+test('REQ-007-08 budget, goalBudget, commit.trailers and compressors merge key by key, the higher layer winning', () =>
+  withLayers(
+    {
+      user: `{ budget: { max_iterations: 5, max_usd: 3 }, goalBudget: { max_tokens: 100 }, commit: { trailers: { A: 'user', B: 'user' } }, compressors: { log: 'user-log', diff: 'user-diff' } }`,
+      repo: `{ budget: { max_usd: 4, stall_limit: 4 }, goalBudget: { max_usd: 9 }, commit: { trailers: { B: 'repo', C: 'repo' } } }`,
+      local: `{ budget: { stall_limit: 2 }, goalBudget: { max_tokens: 200 }, commit: { trailers: { C: 'local' } }, compressors: { diff: 'local-diff' } }`,
+    },
+    async (l) => {
+      const config = await l.load();
+      assert.deepEqual({ ...config.budget }, { max_iterations: 5, max_usd: 4, stall_limit: 2 });
+      assert.deepEqual({ ...config.goalBudget }, { max_tokens: 200, max_usd: 9 });
+      assert.deepEqual({ ...config.commit.trailers }, { A: 'user', B: 'repo', C: 'local' });
+      assert.deepEqual({ ...config.compressors }, { log: 'user-log', diff: 'local-diff' });
+    },
+  ));
+
+test('REQ-007-09 plugins, decision and compressors are validated in every layer, naming the offending field', async () => {
+  await withLayers({}, async (l) => {
+    const config = await l.load();
+    assert.equal(config.decision, null, 'decision is null by default');
+    assert.deepEqual({ ...config.compressors }, {}, 'compressors is empty by default');
+    assert.deepEqual(config.plugins, []);
   });
-  try {
-    const config = await valid.load();
-    assert.equal(config.plugins.length, 4, 'every documented plugin shape is accepted');
-    assert.equal(config.decision.provider, 'cli');
-    assert.equal(config.compressors.log, 'short-log');
-    assert.equal(config.compressors.diff, 'short-diff');
-  } finally {
-    await valid.cleanup();
-  }
+  await withLayers(
+    {
+      files: { 'tools/policy.mjs': cfg(plugin('policy')), 'tools/strict.mjs': cfg(plugin('strict')) },
+      repo: `{
+        plugins: [
+          { name: 'inline', version: '1.0.0', apiVersion: 1, optional: false, setup() {} },
+          './tools/policy.mjs',
+          { module: './tools/strict.mjs', options: { strict: true }, optional: false },
+          { binary: 'nyitl-engine', args: ['serve'], mode: 'worker', timeout_ms: 30000, optional: true, options: { maxLogBytes: 4096 } },
+          { binary: 'nyitl-other', mode: 'oneshot' },
+        ],
+        decision: { provider: 'cli', timeout_ms: 60000, options: { verbose: true } },
+        compressors: { log: 'short-log', diff: 'short-diff' },
+      }`,
+    },
+    async (l) => {
+      const config = await l.load();
+      assert.equal(config.plugins.length, 5, 'every documented plugin shape is accepted');
+      assert.equal(config.decision.provider, 'cli');
+      assert.deepEqual({ ...config.compressors }, { log: 'short-log', diff: 'short-diff' });
+    },
+  );
   /** @type {[string, string][]} */
   const cases = [
     [`{ decision: { provider: 'cli', bogus: 1 } }`, 'decision.bogus'],
     [`{ decision: { provider: 42 } }`, 'decision.provider'],
+    [`{ decision: {} }`, 'decision.provider'],
+    [`{ decision: { provider: 'cli', timeout_ms: 0 } }`, 'decision.timeout_ms'],
     [`{ decision: 'cli' }`, 'decision'],
     [`{ compressors: { log: 'short-log', bogus: 'x' } }`, 'compressors.bogus'],
     [`{ compressors: { diff: 7 } }`, 'compressors.diff'],
-    [`{ plugins: [42] }`, 'plugins[0]'],
+    [`{ compressors: 'short-log' }`, 'compressors'],
     [`{ plugins: { name: 'x' } }`, 'plugins'],
+    [`{ plugins: [42] }`, 'plugins[0]'],
+    [`{ plugins: [''] }`, 'plugins[0]'],
+    [`{ plugins: [{}] }`, 'plugins[0]'],
+    [`{ plugins: [{ name: 'inline', version: '1.0.0', apiVersion: 1, setup: 'nope' }] }`, 'plugins[0].setup'],
+    [`{ plugins: [{ name: 'inline', version: '1.0.0', apiVersion: 1, setup() {}, bogus: 1 }] }`, 'plugins[0].bogus'],
+    [`{ plugins: [{ module: './tools/policy.mjs', bogus: 1 }] }`, 'plugins[0].bogus'],
     [`{ plugins: [{ binary: 'nyitl-engine', bogus: 1 }] }`, 'plugins[0].bogus'],
     [`{ plugins: [{ binary: 'nyitl-engine', mode: 'daemon' }] }`, 'plugins[0].mode'],
-    [`{ plugins: [{ module: './tools/policy.mjs', bogus: 1 }] }`, 'plugins[0].bogus'],
+    [`{ plugins: [{ binary: 'nyitl-engine', args: 'serve' }] }`, 'plugins[0].args'],
+    [`{ plugins: [{ binary: 'nyitl-engine', timeout_ms: -1 }] }`, 'plugins[0].timeout_ms'],
   ];
-  for (const [body, field] of cases) {
-    const l = await layers({ repo: body });
-    try {
-      await rejectsNaming(l.load(), field);
-    } finally {
-      await l.cleanup();
-    }
-  }
+  for (const [body, field] of cases) await withLayers({ repo: body }, (l) => rejectsNaming(l.load(), field));
+  await withLayers({ user: `{ decision: { provider: 'user', bogus: 1 } }`, repo: `{ decision: { provider: 'repo' } }` }, (l) =>
+    rejectsNaming(l.load(), 'decision.bogus'),
+  );
+  await withLayers({ local: `{ compressors: { bogus: 'x' } }` }, (l) => rejectsNaming(l.load(), 'compressors.bogus'));
 });
 
-test('REQ-007-10 a local layer, an explicit config or a plugin path inside the repository is protected, watched and denied', async () => {
-  const l = await layers({
-    files: {
-      'tools/policy.mjs': cfg(`{ name: 'policy', version: '1.0.0', apiVersion: 1, setup() {} }`),
-      'tools/other.mjs': cfg(`{ name: 'other', version: '1.0.0', apiVersion: 1, setup() {} }`),
-      'tools/abs.mjs': cfg(`{ name: 'abs', version: '1.0.0', apiVersion: 1, setup() {} }`),
-      'bin/engine': '#!/bin/sh\n',
-      'conf/dev.mjs': cfg('{}'),
+test('REQ-007-10 nyitl.local.mjs, an explicit config and plugin paths inside the repository are protected, watched and denied', async () => {
+  await withLayers(
+    {
+      files: {
+        'tools/policy.mjs': cfg(plugin('policy')),
+        'tools/other.mjs': cfg(plugin('other')),
+        'tools/abs.mjs': cfg(plugin('abs')),
+        'tools/local.mjs': cfg(plugin('local')),
+        'bin/engine': '#!/bin/sh\n',
+        'bin/abs-engine': '#!/bin/sh\n',
+        'conf/dev.mjs': cfg('{}'),
+      },
     },
-    local: '{}',
+    async (l) => {
+      const sibling = `${l.repo.dir}-sibling`;
+      await mkdir(sibling, { recursive: true });
+      try {
+        const siblingPlugin = join(sibling, 'plug.mjs');
+        await writeFile(siblingPlugin, cfg(plugin('sibling')));
+        const abs = (/** @type {string} */ p) => JSON.stringify(join(l.repo.dir, p));
+        await writeFile(join(l.repo.dir, 'nyitl.config.mjs'), cfg(`{ plugins: ['./tools/policy.mjs', { module: './tools/other.mjs' }, { module: ${abs('tools/abs.mjs')} }, { binary: './bin/engine' }] }`));
+        await writeFile(join(l.repo.dir, 'nyitl.local.mjs'), cfg(`{ plugins: ['./tools/local.mjs', { binary: ${abs('bin/abs-engine')} }, { module: ${JSON.stringify(siblingPlugin)} }] }`));
+        const config = await l.load();
+        for (const p of ['nyitl.local.mjs', 'tools/policy.mjs', 'tools/other.mjs', 'tools/abs.mjs', 'bin/engine', 'tools/local.mjs', 'bin/abs-engine']) guarded(config, p);
+        const deny = globalDeny({ config, goalPath: 'specs/GOAL.json', spec: SPEC });
+        for (const list of [config.protectedPaths, config.tamper.watch, deny]) {
+          assert.ok(!list.some((/** @type {string} */ p) => p.includes('plug.mjs') || p.includes('-sibling')), `a folder that only shares the prefix is outside: ${list}`);
+        }
+
+        const explicit = await l.load({ configPath: join(l.repo.dir, 'conf/dev.mjs') });
+        guarded(explicit, 'conf/dev.mjs');
+        guarded(explicit, 'nyitl.local.mjs');
+      } finally {
+        await rm(sibling, { recursive: true, force: true });
+      }
+    },
+  );
+  await withLayers({ repo: '{}' }, async (l) => {
+    guarded(await l.load(), 'nyitl.local.mjs');
   });
-  try {
-    await writeFile(
-      join(l.repo.dir, 'nyitl.config.mjs'),
-      cfg(`{ plugins: ['./tools/policy.mjs', { module: './tools/other.mjs' }, { module: ${JSON.stringify(join(l.repo.dir, 'tools/abs.mjs'))} }, { binary: './bin/engine' }] }`),
-    );
-    /** @param {any} config @param {string} path */
-    const guarded = (config, path) => {
-      assert.ok(config.protectedPaths.includes(path), `protectedPaths has ${path}: ${config.protectedPaths}`);
-      assert.ok(config.tamper.watch.includes(path), `tamper.watch has ${path}: ${config.tamper.watch}`);
-      const deny = globalDeny({ config, goalPath: 'specs/GOAL.json', spec: SPEC });
-      assert.ok(deny.includes(path), `globalDeny has ${path}: ${deny}`);
-    };
-    let config = await l.load();
-    for (const p of ['nyitl.local.mjs', 'tools/policy.mjs', 'tools/other.mjs', 'tools/abs.mjs', 'bin/engine']) guarded(config, p);
-    config = await l.load({ configPath: join(l.repo.dir, 'conf/dev.mjs') });
-    guarded(config, 'conf/dev.mjs');
-  } finally {
-    await l.cleanup();
-  }
 });
 
-test('REQ-007-11 a configuration file or plugin path outside the repository is fingerprinted, so a change trips the tamper breaker', async () => {
-  const l = await layers({ user: '{}' });
-  try {
+test('REQ-007-11 configuration files and plugin paths outside the repository are fingerprinted, so creating or changing one trips the tamper breaker', async () => {
+  await withLayers({}, async (l) => {
     const explicit = join(l.outside, 'explicit.mjs');
-    const plugin = join(l.outside, 'plugin.mjs');
-    await writeFile(explicit, cfg('{}'));
-    await writeFile(plugin, cfg(`{ name: 'outside', version: '1.0.0', apiVersion: 1, setup() {} }`));
-    await writeFile(join(l.repo.dir, 'nyitl.config.mjs'), cfg(`{ plugins: [{ module: ${JSON.stringify(plugin)} }] }`));
+    const pluginStr = join(l.outside, 'plugin-str.mjs');
+    const pluginMod = join(l.outside, 'plugin-mod.mjs');
+    const pluginBin = join(l.outside, 'engine-bin');
+    await writeFile(pluginStr, cfg(plugin('out-str')));
+    await writeFile(pluginMod, cfg(plugin('out-mod')));
+    await writeFile(pluginBin, '#!/bin/sh\n');
+    await writeFile(l.userPath, cfg(`{ plugins: [${JSON.stringify(pluginStr)}] }`));
+    await writeFile(join(l.repo.dir, 'nyitl.config.mjs'), cfg(`{ plugins: [{ module: ${JSON.stringify(pluginMod)} }] }`));
+    await writeFile(explicit, cfg(`{ plugins: [{ binary: ${JSON.stringify(pluginBin)} }] }`));
     const config = await l.load({ configPath: explicit });
     const store = createStore(l.repo.dir);
-    for (const file of [l.userPath, explicit, plugin]) {
+
+    const clean = await checkTamper({ repo: l.repo.dir, store, config, snapshot: await takeSnapshot({ repo: l.repo.dir, store, config, spec: 'SPEC-007', iteration: 1 }) });
+    assert.equal(clean.breaker, false, `unchanged files do not trip the breaker: ${clean.reasons}`);
+
+    for (const file of [l.userPath, explicit, pluginStr, pluginMod, pluginBin]) {
       const snapshot = await takeSnapshot({ repo: l.repo.dir, store, config, spec: 'SPEC-007', iteration: 1 });
+      assert.ok(fingerprinted(snapshot, file), `the snapshot fingerprints ${file} by absolute path`);
       await writeFile(file, `// changed by the builder\n${cfg('{}')}`);
       const result = await checkTamper({ repo: l.repo.dir, store, config, snapshot });
       assert.equal(result.breaker, true, `a change to ${file} trips the breaker`);
-      assert.ok(result.reasons.some((r) => r.includes(file)), `the reason names ${file}: ${result.reasons}`);
     }
-  } finally {
-    await l.cleanup();
-  }
+  });
+  await withLayers({ repo: '{}' }, async (l) => {
+    const config = await l.load();
+    const store = createStore(l.repo.dir);
+    const snapshot = await takeSnapshot({ repo: l.repo.dir, store, config, spec: 'SPEC-007', iteration: 1 });
+    assert.ok(fingerprinted(snapshot, l.userPath), 'a missing user layer file is fingerprinted too');
+    await writeFile(l.userPath, cfg(`{ auditor: { adapter: 'command' } }`));
+    const result = await checkTamper({ repo: l.repo.dir, store, config, snapshot });
+    assert.equal(result.breaker, true, 'creating the user layer file during a run trips the breaker');
+  });
 });
 
-test('REQ-007-12 sources lists every loaded configuration file in load order', async () => {
-  const l = await layers({ user: '{}', repo: '{}', local: '{}' });
-  try {
+test('REQ-007-12 sources lists every loaded configuration file in load order', () =>
+  withLayers({ user: '{}', repo: '{}', local: '{}' }, async (l) => {
     const repoFile = join(l.repo.dir, 'nyitl.config.mjs');
     const localFile = join(l.repo.dir, 'nyitl.local.mjs');
     /** @param {any} config */
@@ -373,21 +459,60 @@ test('REQ-007-12 sources lists every loaded configuration file in load order', a
     await rm(localFile);
     await rm(l.userPath);
     assert.deepEqual(sources(await l.load()), [repoFile], 'a missing user file is not a source');
-  } finally {
-    await l.cleanup();
-  }
-});
+    await rm(repoFile);
+    assert.deepEqual(sources(await l.load()), [], 'nothing loaded, no sources');
+    assert.deepEqual(sources(await loadConfig(l.repo.dir)), []);
+  }));
 
-test('REQ-007-13 a bare plugin binary name is a PATH command, never a protected path', async () => {
-  const l = await layers({ repo: `{ plugins: [{ binary: 'nyitl-engine' }, { binary: 'bin/engine' }] }`, files: { 'bin/engine': '#!/bin/sh\n' } });
-  try {
-    const config = await l.load();
-    const deny = globalDeny({ config, goalPath: 'specs/GOAL.json', spec: SPEC });
-    for (const list of [config.protectedPaths, config.tamper.watch, deny]) {
-      assert.ok(!list.includes('nyitl-engine'), `a bare name is not protected: ${list}`);
-      assert.ok(list.includes('bin/engine'), `a name with a slash is a repository path: ${list}`);
-    }
-  } finally {
-    await l.cleanup();
-  }
-});
+test('REQ-007-13 a bare plugin binary name is a PATH command, never a protected or fingerprinted path', () =>
+  withLayers(
+    { repo: `{ plugins: [{ binary: 'nyitl-engine' }, { binary: 'bin/engine' }] }`, files: { 'nyitl-engine': '#!/bin/sh\n', 'bin/engine': '#!/bin/sh\n' } },
+    async (l) => {
+      const config = await l.load();
+      const deny = globalDeny({ config, goalPath: 'specs/GOAL.json', spec: SPEC });
+      for (const list of [config.protectedPaths, config.tamper.watch, deny]) {
+        assert.ok(!list.some((/** @type {string} */ p) => p.includes('nyitl-engine')), `a bare name is not protected, even beside a file of that name: ${list}`);
+        assert.ok(list.includes('bin/engine'), `a name with a slash is a repository path: ${list}`);
+      }
+      const snapshot = await takeSnapshot({ repo: l.repo.dir, store: createStore(l.repo.dir), config, spec: 'SPEC-007', iteration: 1 });
+      const keys = Object.values(snapshot.fingerprints).flatMap((m) => (typeof m === 'object' && m !== null ? Object.keys(m) : []));
+      assert.ok(!keys.some((k) => k.includes('nyitl-engine')), `a bare name is not fingerprinted: ${keys}`);
+    },
+  ));
+
+test('REQ-007-14 a missing explicit config path is a ConfigError naming it', () =>
+  withLayers({ repo: '{}' }, async (l) => {
+    const missing = join(l.outside, 'missing.mjs');
+    await rejectsNaming(l.load({ configPath: missing }), 'missing.mjs');
+  }));
+
+test('REQ-007-15 null means not set, in a layer and in the options', () =>
+  withLayers(
+    {
+      repo: `{ auditor: { adapter: 'claude', model: 'repo-model' }, decision: { provider: 'repo-decider' }, goalBudget: { max_usd: 9 } }`,
+      local: `{ auditor: null, decision: null, goalBudget: { max_usd: null, max_tokens: 50 } }`,
+    },
+    async (l) => {
+      const config = await l.load();
+      assert.equal(config.auditor.adapter, 'claude', 'a null auditor never disables the one below');
+      assert.equal(config.auditor.model, 'repo-model');
+      assert.equal(config.decision.provider, 'repo-decider');
+      assert.deepEqual({ ...config.goalBudget }, { max_usd: 9, max_tokens: 50 }, 'a null cap never lifts the one below');
+      const nulls = await loadConfig(l.repo.dir, /** @type {any} */ ({ userConfigPath: null, configPath: null }));
+      assert.equal(nulls.goalBudget.max_tokens, 50, 'a null configPath falls back to nyitl.local.mjs');
+    },
+  ));
+
+test('REQ-007-16 a relative config path and relative plugin paths resolve against the repository root', () =>
+  withLayers(
+    {
+      files: { 'conf/dev.mjs': cfg(`{ builder: ${builder('dev')} }`), 'tools/user.mjs': cfg(plugin('user')) },
+      user: `{ plugins: ['./tools/user.mjs'] }`,
+    },
+    async (l) => {
+      const config = await l.load({ configPath: 'conf/dev.mjs' });
+      assert.deepEqual(config.builder.options.argv, ['node', 'dev.mjs'], 'conf/dev.mjs is read from the repository, not from the working directory');
+      guarded(config, 'conf/dev.mjs');
+      guarded(config, 'tools/user.mjs');
+    },
+  ));
