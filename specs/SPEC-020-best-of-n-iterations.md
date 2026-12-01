@@ -40,7 +40,7 @@ N builders work in parallel workspaces; the locked tests and the gates pick the 
 
 - **REQ-020-01** THE SYSTEM SHALL accept `bestOf: { n, when, adapters?, maxParallel? }` in the configuration, with `n` from 2 to 8, `when` `always` or `stall`, `adapters` a list of adapter names or `{ adapter, model?, options? }` descriptors and `1 ≤ maxParallel ≤ n` (default n), and SHALL raise a ConfigError otherwise.
 - **REQ-020-02** THE SYSTEM SHALL accept `--best-of <n>` on `nyitl run` and `nyitl resume`, with n from 1 to 8, setting `n` and `when: always`, `--best-of 1` turning best-of-N off.
-- **REQ-020-03** WHERE `bestOf.when` is `stall`, THE SYSTEM SHALL run as best-of-N exactly the iterations of a spec whose `stallCount` is above 0, and the others with a single builder.
+- **REQ-020-03** WHERE the best-of-N trigger is `stall`, THE SYSTEM SHALL run as best-of-N exactly the iterations of a spec whose `stallCount` is above 0, and the others with a single builder.
 - **REQ-020-04** WHEN an iteration runs as best-of-N, THE SYSTEM SHALL create one workspace per attempt k from 1 to N, labelled `<spec>-r<round>-i<iteration>-a<k>`, from the branch's HEAD as both `originBase` and `checkout`, running at most `maxParallel` attempts at once.
 - **REQ-020-05** THE SYSTEM SHALL run attempt k with `adapters[(k − 1) mod length]` when `adapters` is set and the builder's adapter otherwise, never inheriting a model across different adapters, sending the iteration's prompt followed by the line `Attempt k of N: an independent attempt; other attempts may take another approach.`
 - **REQ-020-06** THE SYSTEM SHALL apply `iteration_timeout_ms` to each attempt on its own.
