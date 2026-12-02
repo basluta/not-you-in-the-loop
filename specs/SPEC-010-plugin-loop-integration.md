@@ -2,7 +2,7 @@
 id: SPEC-010
 title: Plugin integration in the loop and the goal runner
 kind: task
-status: draft
+status: ready
 depends_on: ["SPEC-009"]
 context_files: []
 commit:
@@ -64,4 +64,4 @@ Design: `docs/superpowers/specs/2026-11-24-plugin-extension-system-design.md`, s
 
 ## Human verification
 
-**Objective:** TODO(human)
+**Objective:** On a throwaway repo I declare in `nyitl.config.mjs` a plugin module that registers a builder adapter `echo`, a `pre-auditor` gate `review` that always fails with `meta: { score: 0 }`, and a stall detector that answers `stalled: true` with the reason `going in circles`, and I make `echo` the builder. I run `nyitl run` and see it stop on the `stall` breaker with the reason `going in circles` after a single iteration, and in that iteration's receipt under `.nyitl/receipts/` I see `review` failed with its `meta` and the `auditor` skipped.
