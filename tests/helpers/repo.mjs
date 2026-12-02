@@ -1,6 +1,7 @@
 // Temporary git repositories for tests. Importing this module isolates every
 // git call in the test process from the developer's global and system config,
-// and from git variables set by an enclosing hook.
+// and from git variables set by an enclosing hook, and keeps the developer's
+// own nyitl user configuration away from the CLI.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtemp, realpath, writeFile, readFile, mkdir, rm, access } from 'node:fs/promises';
@@ -18,6 +19,8 @@ process.once('exit', () => rmSync(isolation, { recursive: true, force: true }));
 process.env.GIT_CONFIG_GLOBAL = emptyConfig;
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 process.env.GIT_TERMINAL_PROMPT = '0';
+// Tests of the user configuration layer clear it in the child's environment.
+process.env.NYITL_NO_USER_CONFIG = '1';
 for (const v of [
   'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX', 'GIT_COMMON_DIR',
   // An identity or a `-c` setting from the environment would outrank each test repo's own config.
