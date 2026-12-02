@@ -28,7 +28,7 @@ const OK = 'test "$(cat src/value.txt 2>/dev/null)" = ok';
 // Its output differs from the command text, which the prompt also shows.
 const NOISY = "printf 'raw %s line' failure; exit 1";
 const FAILING = { iterations: [[{ write: 'src/value.txt', content: 'no 1' }], [{ write: 'src/value.txt', content: 'no 2' }], [{ write: 'src/value.txt', content: 'no 3' }]] };
-const RUN_OPTIONS = { goalPath: 'specs/GOAL.json', targetSpec: null, adapter: null, maxIterations: null, maxUsd: null, configPath: null };
+const RUN_OPTIONS = { goalPath: 'specs/GOAL.json', targetSpec: null, adapter: null, maxIterations: null, maxUsd: null };
 
 // The probe plugin. Options: out (events directory), gates, adapter,
 // compressor, decision, stall and hooks, each described where it is read.
@@ -142,7 +142,7 @@ export default {
       });
     }
 
-    // stall: [{ name, stalledFrom?: n (stalled from the n-th call on), reason?, throws?, malformed? }]
+    // stall: [{ name, stalledFrom?: n (stalled from the n-th call on), reason?, throws?, malformed?: 'stalled'|'reason' }]
     for (const d of o.stall || []) {
       let asked = 0;
       registry.registerStallDetector({
@@ -158,7 +158,8 @@ export default {
             signal: input.signal instanceof AbortSignal,
           });
           if (d.throws) throw new Error('detector ' + d.name + ' broke');
-          if (d.malformed) return { stalled: 'yes', reason: 7 };
+          if (d.malformed === 'stalled') return { stalled: 'yes', reason: 'not a boolean' };
+          if (d.malformed === 'reason') return { stalled: true, reason: 7 };
           return { stalled: d.stalledFrom !== undefined && asked >= d.stalledFrom, reason: d.reason || 'still moving' };
         },
       });
@@ -176,6 +177,14 @@ export default {
   },
 };
 `;
+
+/**
+ * The receipt's gate names in canonical order.
+ * @param {string[]} postTest
+ * @param {string[]} preAuditor
+ */
+const canonical = (postTest, preAuditor) => ['scope', 'builder', 'db', 'test', 'verify-side-effects', ...postTest, ...preAuditor, 'auditor'];
+const CFG_PASS = "gates: [{ name: 'cfg', async run() { note({ event: 'gate', name: 'cfg' }); return { status: 'pass', details: 'cfg passed' }; } }]";
 
 /** @param {string} prefix */
 const tempDir = async (prefix) => realpath(await mkdtemp(join(tmpdir(), prefix)));
@@ -339,20 +348,36 @@ test('REQ-010-01 gates run in the canonical order, configuration gates before pl
   await withProject({
     // Registered pre-auditor first: the phase, not the registration order, places it.
     probe: { gates: [{ name: 'review', phase: 'pre-auditor' }, { name: 'lint' }], stall: [{ name: 'idle', stalledFrom: 1 }] },
-    extra: "gates: [{ name: 'cfg', async run() { note({ event: 'gate', name: 'cfg' }); return { status: 'pass', details: 'cfg passed' }; } }]",
+    extra: CFG_PASS,
   }, async (t) => {
     const { r } = await t.run();
     assert.equal(r.exitCode, 4, r.message);
     const events = await t.events();
     assert.deepEqual(events.filter((e) => e.event === 'gate').map((e) => e.name), ['cfg', 'lint', 'review', 'auditor']);
     const receipt = await t.receipt(1);
-    assert.deepEqual(receipt.gates.map((/** @type {any} */ g) => g.name), ['scope', 'builder', 'db', 'test', 'verify-side-effects', 'cfg', 'lint', 'review', 'auditor']);
+    assert.deepEqual(receipt.gates.map((/** @type {any} */ g) => g.name), canonical(['cfg', 'lint'], ['review']));
     for (const name of ['verify-side-effects', 'cfg', 'lint', 'review', 'auditor']) assert.equal(gate(receipt, name).status, 'pass', name);
     assert.equal(events.filter((e) => e.event === 'assess').length, 0, 'a passing iteration asks no stall detector');
     for (const e of events.filter((x) => x.event === 'gate' && (x.name === 'lint' || x.name === 'review'))) {
       assert.equal(e.decisionIsNull, true, 'without a configured provider ctx.decision is null');
     }
   });
+  // A failing test, and a tamper breaker before any gate, list them all as skipped, in the same order.
+  const cases = [
+    { spec: { verifyTest: 'false', budget: { max_iterations: 1 } }, verdict: 'fail' },
+    { scenario: { iterations: [[{ write: 'src/value.txt', content: 'ok' }, { write: 'tools/probe.mjs', content: 'export default {};\n' }]] }, verdict: 'breaker' },
+  ];
+  for (const c of cases) {
+    await withProject({ probe: { gates: [{ name: 'review', phase: 'pre-auditor' }, { name: 'lint' }] }, extra: CFG_PASS, spec: c.spec, scenario: c.scenario }, async (t) => {
+      const { r } = await t.run();
+      assert.equal(r.exitCode, 2, r.message);
+      const receipt = await t.receipt(1);
+      assert.equal(receipt.verdict, c.verdict);
+      assert.deepEqual(receipt.gates.map((/** @type {any} */ g) => g.name), canonical(['cfg', 'lint'], ['review']), c.verdict);
+      for (const name of ['cfg', 'lint', 'review', 'auditor']) assert.equal(gate(receipt, name).status, 'skip', `${c.verdict}: ${name}`);
+      assert.deepEqual((await t.events()).filter((e) => e.event === 'gate'), [], c.verdict);
+    });
+  }
 });
 
 test('REQ-010-02 a plugin gate that fails, throws or returns an invalid result fails and skips the gates after it and the auditor', async () => {
@@ -360,13 +385,22 @@ test('REQ-010-02 a plugin gate that fails, throws or returns an invalid result f
     { gates: [{ name: 'lint', status: 'fail' }, { name: 'review', phase: 'pre-auditor' }], failed: 'lint', skipped: ['review', 'auditor'] },
     { gates: [{ name: 'lint', invalid: true }, { name: 'review', phase: 'pre-auditor' }], failed: 'lint', skipped: ['review', 'auditor'] },
     { gates: [{ name: 'lint' }, { name: 'review', phase: 'pre-auditor', throws: true }, { name: 'second', phase: 'pre-auditor' }], failed: 'review', skipped: ['second', 'auditor'] },
+    {
+      gates: [{ name: 'lint' }, { name: 'review', phase: 'pre-auditor' }],
+      extra: "gates: [{ name: 'cfg', async run() { note({ event: 'gate', name: 'cfg' }); return { status: 'fail', details: 'cfg failed' }; } }]",
+      failed: 'cfg',
+      skipped: ['lint', 'review', 'auditor'],
+    },
   ];
   for (const c of cases) {
-    await withProject({ probe: { gates: c.gates }, spec: { budget: { max_iterations: 1 } } }, async (t) => {
+    await withProject({ probe: { gates: c.gates }, extra: c.extra, spec: { budget: { max_iterations: 1 } } }, async (t) => {
       const { r } = await t.run();
       assert.equal(r.exitCode, 2, r.message);
       const receipt = await t.receipt(1);
       assert.equal(receipt.verdict, 'fail');
+      const preAuditor = c.gates.filter((g) => g.phase === 'pre-auditor').map((g) => g.name);
+      const postTest = [...(c.extra ? ['cfg'] : []), ...c.gates.filter((g) => !g.phase).map((g) => g.name)];
+      assert.deepEqual(receipt.gates.map((/** @type {any} */ g) => g.name), canonical(postTest, preAuditor));
       assert.equal(gate(receipt, c.failed).status, 'fail', c.failed);
       const ran = (await t.events()).filter((e) => e.event === 'gate').map((e) => e.name);
       for (const name of c.skipped) {
@@ -391,6 +425,7 @@ test('REQ-010-03 a gate that changes a locked or out-of-scope path is undone, fa
       const receipt = await t.receipt(1);
       assert.equal(receipt.verdict, 'fail');
       assert.equal(gate(receipt, 'verify-side-effects').status, 'fail');
+      assert.deepEqual(receipt.gates.map((/** @type {any} */ g) => g.name), canonical(['lint'], ['review']), 'verify-side-effects is listed once');
       assert.ok(receipt.violations.some((/** @type {any} */ v) => v.path === c.path), JSON.stringify(receipt.violations));
       const ran = (await t.events()).filter((e) => e.event === 'gate').map((e) => e.name);
       for (const name of c.skipped) {
@@ -403,7 +438,7 @@ test('REQ-010-03 a gate that changes a locked or out-of-scope path is undone, fa
 
 test('REQ-010-04 a gate meta lands in its receipt entry and in ctx.gateMeta of the gates after it', async () => {
   await withProject({
-    probe: { gates: [{ name: 'lint', meta: { lines: 3 } }, { name: 'review', phase: 'pre-auditor', status: 'fail', meta: { score: 0 } }] },
+    probe: { gates: [{ name: 'lint', meta: { lines: 3 } }, { name: 'lint2', meta: { ok: true } }, { name: 'review', phase: 'pre-auditor', status: 'fail', meta: { score: 0 } }] },
     spec: { budget: { max_iterations: 1 } },
   }, async (t) => {
     const { r } = await t.run();
@@ -412,8 +447,9 @@ test('REQ-010-04 a gate meta lands in its receipt entry and in ctx.gateMeta of t
     assert.deepEqual(gate(receipt, 'lint').meta, { lines: 3 });
     assert.deepEqual(gate(receipt, 'review').meta, { score: 0 });
     assert.equal(gate(receipt, 'scope').meta ?? null, null, 'a gate without meta carries none');
-    const review = (await t.events()).find((e) => e.event === 'gate' && e.name === 'review');
-    assert.deepEqual(review.gateMeta, { lint: { lines: 3 } });
+    const ran = (await t.events()).filter((e) => e.event === 'gate');
+    assert.deepEqual(ran.find((e) => e.name === 'lint2').gateMeta, { lint: { lines: 3 } }, 'within one phase');
+    assert.deepEqual(ran.find((e) => e.name === 'review').gateMeta, { lint: { lines: 3 }, lint2: { ok: true } }, 'across phases');
   });
   // A passing pre-auditor screen hands its scores to the Auditor, and the closed receipt keeps them.
   await withProject({ probe: { gates: [{ name: 'review', phase: 'pre-auditor', meta: { score: 1 } }] } }, async (t) => {
@@ -458,6 +494,25 @@ test('REQ-010-05 a failed gate output passes through the log compressor, while t
     assert.ok(Buffer.byteLength(kept) <= 8192 && Buffer.byteLength(kept) > 8000, String(Buffer.byteLength(kept)));
     assert.ok(kept.endsWith('END'));
     assert.ok(kept.startsWith('é'), 'cut on a character boundary');
+  });
+  // Any failed gate with output, a plugin gate included; never a passing gate's output or a failure without output.
+  await withProject({
+    probe: { compressor: { name: 'squeeze', log: true }, gates: [{ name: 'noisy-pass', output: 'pass output' }, { name: 'noisy-fail', phase: 'pre-auditor', status: 'fail', output: 'pre-auditor raw' }] },
+    spec: { budget: { max_iterations: 1 } },
+  }, async (t) => {
+    const { r } = await t.run();
+    assert.equal(r.exitCode, 2, r.message);
+    const calls = (await t.events()).filter((e) => e.event === 'compressLog');
+    assert.deepEqual(calls.map((c) => [c.gateName, c.rawOutput]), [['noisy-fail', 'pre-auditor raw']]);
+    const receipt = await t.receipt(1);
+    assert.equal(gate(receipt, 'noisy-fail').outputTail, '[compressed #1] noisy-fail');
+    assert.equal(gate(receipt, 'noisy-pass').outputTail, 'pass output');
+  });
+  await withProject({ probe: { compressor: { name: 'squeeze', log: true }, gates: [{ name: 'quiet', status: 'fail' }] }, spec: { budget: { max_iterations: 1 } } }, async (t) => {
+    const { r } = await t.run();
+    assert.equal(r.exitCode, 2, r.message);
+    assert.equal(gate(await t.receipt(1), 'quiet').status, 'fail');
+    assert.equal((await t.events()).filter((e) => e.event === 'compressLog').length, 0);
   });
 });
 
@@ -561,12 +616,17 @@ test('REQ-010-09 run and resume load the plugins under the lock, before the bran
     assert.ok(logs.some((l) => /^warning: .*missing\.mjs/.test(l)), logs.join('\n'));
   });
   // A breaker, then a resume: one load and one dispose each.
-  await withProject({ probe: { gates: [{ name: 'lint', status: 'fail' }] }, spec: { budget: { max_iterations: 1 } } }, async (t) => {
+  await withProject({
+    probe: { gates: [{ name: 'lint', status: 'fail' }] },
+    plugins: [{ module: './tools/missing.mjs', optional: true }],
+    spec: { budget: { max_iterations: 1 } },
+  }, async (t) => {
     const first = await t.run();
     assert.equal(first.r.exitCode, 2, first.r.message);
     assert.equal((await t.events()).filter((e) => e.event === 'teardown').length, 1);
     const second = await t.resume({ maxIterations: 2 });
     assert.equal(second.r.exitCode, 2, second.r.message);
+    assert.ok(second.logs.some((l) => /^warning: .*missing\.mjs/.test(l)), second.logs.join('\n'));
     const events = await t.events();
     const setups = events.filter((e) => e.event === 'setup');
     assert.equal(setups.length, 2);
@@ -587,9 +647,9 @@ test('REQ-010-09 run and resume load the plugins under the lock, before the bran
 test('REQ-010-10 a dry run loads, reports and disposes of the plugins without touching git or .nyitl/', async () => {
   await withProject({ probe: { gates: [{ name: 'lint' }] }, plugins: [{ module: './tools/missing.mjs', optional: true }] }, async (t) => {
     const before = await gitState(t.p);
-    const { r } = await t.run({ dryRun: true });
+    const { r, logs } = await t.run({ dryRun: true });
     assert.equal(r.exitCode, 0, r.message);
-    assert.match(r.message, /^warning: .*missing\.mjs/m);
+    assert.match([...logs, r.message].join('\n'), /^warning: .*missing\.mjs/m, 'in the output or the log');
     const events = await t.events();
     assert.deepEqual(events.map((e) => e.event), ['setup', 'teardown']);
     assert.equal(events[0].locked, false);
@@ -633,11 +693,11 @@ test('REQ-010-11 --config resolves against the starting directory, is stored in 
     assert.equal(s.breakerReason, 'max_iterations');
     assert.equal(s.specs['SPEC-001'].iterations, 1);
   });
-  // Without --config: null.
+  // Without --config: left out, as SPEC-000 compares runOptions whole.
   await withProject({ probe: null, scenario: FAILING, spec: { budget: { max_iterations: 1 } } }, async (t) => {
     const { r } = await t.run();
     assert.equal(r.exitCode, 2, r.message);
-    assert.equal((await t.state()).runOptions.configPath, null);
+    assert.equal('configPath' in (await t.state()).runOptions, false);
   });
   // The CLI flag, relative to the current directory.
   await withProject({ probe: null, files: { 'conf/alt.mjs': 'export default { budget: { max_iterations: 1 } };\n', 'src/.keep': '' } }, async (t) => {
@@ -669,7 +729,7 @@ test('REQ-010-12 a state.json without runOptions.configPath resumes as if it wer
     const second = await t.resume({ maxIterations: 2 });
     assert.equal(second.r.exitCode, 2, second.r.message);
     assert.equal((await t.events()).filter((e) => e.event === 'hook').length, 1);
-    assert.equal((await t.state()).runOptions.configPath, null);
+    assert.equal((await t.state()).runOptions.configPath ?? null, null);
   });
 });
 
@@ -755,7 +815,7 @@ test('REQ-010-14 a stall detector trips the stall breaker early, seeing the roun
 
 test('REQ-010-15 a failing or malformed stall detector is a warning, and the deterministic stall check still trips', async () => {
   await withProject({
-    probe: { stall: [{ name: 'broken', throws: true }, { name: 'garbled', malformed: true }, { name: 'calm' }] },
+    probe: { stall: [{ name: 'broken', throws: true }, { name: 'garbled', malformed: 'stalled' }, { name: 'half', malformed: 'reason' }, { name: 'calm' }] },
     scenario: { iterations: [[]] },
     spec: { budget: { stall_limit: 2 } },
   }, async (t) => {
@@ -765,9 +825,9 @@ test('REQ-010-15 a failing or malformed stall detector is a warning, and the det
     const s = await t.state();
     assert.equal(s.breakerReason, 'stall');
     assert.equal(s.specs['SPEC-001'].iterations, 2);
-    assert.deepEqual((await t.events()).filter((e) => e.event === 'assess').map((e) => e.name), ['broken', 'garbled', 'calm']);
+    assert.deepEqual((await t.events()).filter((e) => e.event === 'assess').map((e) => e.name), ['broken', 'garbled', 'half', 'calm']);
     const receipt = await t.receipt(1);
-    for (const name of ['broken', 'garbled']) {
+    for (const name of ['broken', 'garbled', 'half']) {
       assert.ok(logs.some((l) => l.startsWith('warning:') && l.includes(name)), `${name}: ${logs.join('\n')}`);
       assert.ok(receipt.warnings.some((/** @type {string} */ w) => w.includes(name)), `${name}: ${JSON.stringify(receipt.warnings)}`);
     }
@@ -872,19 +932,28 @@ test('REQ-010-19 an adapter nobody registers is a ConfigError naming it, before 
 
 test('REQ-010-20 plugin hooks run after the configuration hook, each failure on its own, without changing the verdict', async () => {
   await withProject({
-    probe: { hooks: [{ name: 'beforeIteration' }, { name: 'afterGates', tag: 'first', throws: true }, { name: 'afterGates', tag: 'second' }, { name: 'onSpecBuilt' }] },
-    extra: "hooks: { afterGates: () => note({ event: 'config-hook', name: 'afterGates' }) }",
+    probe: {
+      hooks: [
+        { name: 'beforeIteration' },
+        { name: 'afterGates', tag: 'first', throws: true }, { name: 'afterGates', tag: 'second' },
+        { name: 'onSpecBuilt', tag: 'first', throws: true }, { name: 'onSpecBuilt', tag: 'second' },
+      ],
+    },
+    extra: "hooks: { afterGates: () => note({ event: 'config-hook', name: 'afterGates' }), onSpecBuilt: () => note({ event: 'config-hook', name: 'onSpecBuilt' }) }",
   }, async (t) => {
     const { r } = await t.run();
     assert.equal(r.exitCode, 4, r.message);
     const events = (await t.events()).filter((e) => e.event === 'hook' || e.event === 'config-hook');
-    assert.deepEqual(events.map((e) => (e.event === 'config-hook' ? 'config' : e.tag ? `${e.name}:${e.tag}` : e.name)), [
-      'beforeIteration', 'config', 'afterGates:first', 'afterGates:second', 'onSpecBuilt',
+    assert.deepEqual(events.map((e) => (e.event === 'config-hook' ? `config:${e.name}` : e.tag ? `${e.name}:${e.tag}` : e.name)), [
+      'beforeIteration', 'config:afterGates', 'afterGates:first', 'afterGates:second', 'config:onSpecBuilt', 'onSpecBuilt:first', 'onSpecBuilt:second',
     ]);
     for (const e of events.filter((x) => x.event === 'hook')) assert.equal(e.spec, 'SPEC-001', e.name);
     const receipt = await t.receipt(1);
     assert.equal(receipt.verdict, 'pass');
-    assert.ok(receipt.warnings.some((/** @type {string} */ w) => /hook afterGates failed: .*first broke/.test(w)), JSON.stringify(receipt.warnings));
+    assert.match(await t.p.read('specs/SPEC-001.md'), /^status: built$/m, 'the verdict stands');
+    for (const name of ['afterGates', 'onSpecBuilt']) {
+      assert.ok(receipt.warnings.some((/** @type {string} */ w) => new RegExp(`hook ${name} failed: .*first broke`).test(w)), `${name}: ${JSON.stringify(receipt.warnings)}`);
+    }
   });
   await withProject({
     probe: { gates: [{ name: 'lint', status: 'fail' }], hooks: [{ name: 'onBreaker', tag: 'first', throws: true }, { name: 'onBreaker', tag: 'second' }] },
@@ -895,23 +964,39 @@ test('REQ-010-20 plugin hooks run after the configuration hook, each failure on 
     const fired = (await t.events()).filter((e) => e.event === 'hook');
     assert.deepEqual(fired.map((e) => [e.tag, e.reason]), [['first', 'max_iterations'], ['second', 'max_iterations']]);
     assert.ok(logs.some((l) => /^warning: hook onBreaker failed: .*first broke/.test(l)), logs.join('\n'));
+    assert.ok((await t.receipt(1)).warnings.some((/** @type {string} */ w) => /hook onBreaker failed: .*first broke/.test(w)), 'and in the receipt');
   });
 });
 
-test('REQ-010-21 nyitl verify loads the plugins of the stored --config, fires their onSpecVerified hooks and disposes of them', async () => {
-  await withProject({ probe: null }, async (t) => {
+test('REQ-010-21 nyitl verify loads the plugins of the stored --config, fires their onSpecVerified hooks after the configuration one and disposes of them', async () => {
+  await withProject({ probe: null, extra: "hooks: { onSpecVerified: () => note({ event: 'config-hook', name: 'onSpecVerified' }) }" }, async (t) => {
     const ext = join(t.out, 'run.config.mjs');
-    const plugins = [{ module: './tools/probe.mjs', options: { out: t.out, hooks: [{ name: 'onSpecVerified' }] } }];
-    await writeFile(ext, `export default ${JSON.stringify({ plugins })};\n`);
+    /** @param {string} module */
+    const configWith = (module) => {
+      const hooks = [{ name: 'onSpecVerified', tag: 'first', throws: true }, { name: 'onSpecVerified', tag: 'second' }];
+      return `export default ${JSON.stringify({ plugins: [{ module, options: { out: t.out, hooks } }] })};\n`;
+    };
+    await writeFile(ext, configWith('./tools/probe.mjs'));
     const { r } = await t.run({ configPath: ext });
     assert.equal(r.exitCode, 4, r.message);
+    const verify = () => cli(['verify'], { cwd: t.p.dir, env: process.env, tty: true, input: 'pass\n\ny\n' });
+    // A plugin that fails to load: no verdict, exit 1, the lock released.
+    await writeFile(ext, configWith('./tools/nope.mjs'));
+    const refused = verify();
+    assert.equal(refused.status, 1, refused.stdout);
+    assert.match(refused.stderr, /nope\.mjs/);
+    assert.equal(existsSync(join(t.p.dir, '.nyitl', 'run.lock')), false);
+    assert.match(await t.p.read('specs/SPEC-001.md'), /^status: built$/m);
+    await writeFile(ext, configWith('./tools/probe.mjs'));
     const before = (await t.events()).length;
-    const verified = cli(['verify'], { cwd: t.p.dir, env: process.env, tty: true, input: 'pass\n\ny\n' });
+    const verified = verify();
     assert.equal(verified.status, 0, verified.stderr);
     const events = (await t.events()).slice(before);
-    assert.deepEqual(events.map((e) => e.event), ['setup', 'hook', 'teardown']);
+    assert.deepEqual(events.map((e) => (e.event === 'hook' ? `hook:${e.tag}` : e.event === 'config-hook' ? 'config' : e.event)), ['setup', 'config', 'hook:first', 'hook:second', 'teardown']);
     assert.equal(events[0].locked, true, 'loaded under the run lock');
-    assert.deepEqual([events[1].name, events[1].spec, events[1].verdict], ['onSpecVerified', 'SPEC-001', 'pass']);
+    for (const e of events.filter((x) => x.event === 'hook')) assert.deepEqual([e.spec, e.verdict], ['SPEC-001', 'pass']);
+    const receipt = JSON.parse(await t.p.read('.nyitl/receipts/SPEC-001/verification-1.json'));
+    assert.ok(receipt.warnings.some((/** @type {string} */ w) => /hook onSpecVerified failed: .*first broke/.test(w)), JSON.stringify(receipt.warnings));
   });
 });
 
@@ -939,6 +1024,22 @@ test('REQ-010-22 a plugin that fails to load stops run and resume with exit 1, c
     assert.deepEqual(await gitState(t.p), before, 'no manual checkpoint, no branch');
     assert.deepEqual(await readdir(join(t.p.dir, '.nyitl', 'receipts', 'SPEC-001')), receipts, 'no iteration');
     assert.equal(existsSync(join(t.p.dir, '.nyitl', 'run.lock')), false);
+  });
+});
+
+test('REQ-010-23 a plugin gate named like a configuration gate is a ConfigError naming it, before any branch or iteration', async () => {
+  await withProject({ probe: { gates: [{ name: 'lint' }] }, extra: "gates: [{ name: 'lint', async run() { return { status: 'pass', details: 'configuration lint' }; } }]" }, async (t) => {
+    const before = await gitState(t.p);
+    const dry = await t.run({ dryRun: true });
+    assert.equal(dry.r.exitCode, 1, dry.r.message);
+    assert.match(dry.r.message, /\blint\b/);
+    const { r } = await t.run();
+    assert.equal(r.exitCode, 1, r.message);
+    assert.match(r.message, /\blint\b/);
+    assert.deepEqual(await gitState(t.p), before);
+    assert.equal(existsSync(join(t.p.dir, '.nyitl', 'state.json')), false);
+    assert.equal(existsSync(join(t.p.dir, '.nyitl', 'run.lock')), false);
+    assert.deepEqual((await t.events()).filter((e) => e.event === 'gate'), []);
   });
 });
 
