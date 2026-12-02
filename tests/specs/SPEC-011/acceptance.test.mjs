@@ -151,6 +151,10 @@ const ACTS = {
   async throws() {
     throw new Error('the command broke');
   },
+  async refuse(ctx, c) {
+    const { CommandRefusal } = await import(c.refusal);
+    throw new CommandRefusal('refused for a reason');
+  },
   async returns(ctx, c) {
     return c.value;
   },
@@ -521,6 +525,7 @@ test('REQ-011-05 the CLI dispatches a plugin command, honouring --config and dis
       const r = await k.cli(argv);
       assert.equal(r.code, 1, argv.join(' '));
       assert.equal(r.stdout, '');
+      assert.match(r.stderr, /--config/, argv.join(' '));
     }
     // A configuration or a plugin that fails to load: exit 1 with its message.
     await writeFile(ext, `export default ${JSON.stringify({ plugins: [kit, { module: './tools/missing.mjs' }] })};\n`);
@@ -666,7 +671,7 @@ test('REQ-011-08 a command signal aborts on SIGINT', async () => {
       for (let i = 0; i < 400 && !existsSync(ready) && alive(); i++) await sleep(25);
       assert.ok(existsSync(ready), `the command started: ${stderr}`);
       child.kill('SIGINT');
-      const outcome = await Promise.race([exited, sleep(15000).then(() => 'still running')]);
+      const outcome = await Promise.race([exited, sleep(15000, 'still running', { ref: false })]);
       assert.deepEqual(outcome, { code: 130, signal: null }, stderr);
       assert.ok((await k.events()).some((e) => e.event === 'teardown'), 'disposed after the interrupt');
     } finally {
@@ -948,8 +953,10 @@ test('REQ-011-17 resume calls the guards too, and a block keeps the stored statu
     assert.equal(state.specs['SPEC-001'].iterations, 1, 'no iteration');
     assert.deepEqual(await gitState(k.p), before);
     assert.equal(existsSync(join(k.p.dir, '.nyitl', 'run.lock')), false);
-    const g = (await k.events()).filter((e) => e.event === 'guard').at(-1);
+    const events = await k.events();
+    const g = events.filter((e) => e.event === 'guard').at(-1);
     assert.deepEqual([g.locked, g.head, g.specs], [true, 'ref: refs/heads/nyitl/GOAL-test', ['SPEC-001']]);
+    assert.equal(events.filter((e) => e.event === 'teardown').length, 2, 'the blocked resume disposed of the plugins');
   });
 });
 
@@ -961,8 +968,18 @@ test('REQ-011-18 a dry run calls every guard without the lock and reports a bloc
     assert.match(r.message, /release freeze/);
     const guards = (await k.events()).filter((e) => e.event === 'guard');
     assert.deepEqual(guards.map((g) => [g.name, g.locked, g.specs]), [['look', false, ['SPEC-001']], ['freeze', false, ['SPEC-001']]]);
+    assert.equal((await k.events()).filter((e) => e.event === 'teardown').length, 1);
     assert.equal(existsSync(join(k.p.dir, '.nyitl')), false);
     assert.deepEqual(await gitState(k.p), before);
+  });
+  // Guards that pass: the dry run succeeds.
+  await withKit({ kit: { guards: [{ name: 'look' }] } }, async (k) => {
+    const r = await runGoal({ cwd: k.p.dir, log: () => {}, dryRun: true });
+    assert.equal(r.exitCode, 0, r.message);
+    const events = await k.events();
+    assert.deepEqual(events.filter((e) => e.event === 'guard').map((g) => [g.name, g.locked]), [['look', false]]);
+    assert.equal(events.filter((e) => e.event === 'teardown').length, 1);
+    assert.equal(existsSync(join(k.p.dir, '.nyitl')), false);
   });
 });
 
@@ -980,8 +997,10 @@ test('REQ-011-19 every guard runs, each reason is printed with its guard, and a 
     const before = await gitState(k.p);
     const r = await k.cli(['run']);
     assert.equal(r.code, 1, r.stderr);
-    assert.match(r.stderr, /^.*\bfreeze\b.*release freeze.*$/m);
-    assert.match(r.stderr, /^.*\bfreeze\b.*ask the owner.*$/m);
+    const lines = r.stderr.split('\n');
+    const releaseLine = lines.findIndex((l) => /\bfreeze\b.*release freeze/.test(l));
+    const ownerLine = lines.findIndex((l) => /\bfreeze\b.*ask the owner/.test(l));
+    assert.ok(releaseLine >= 0 && ownerLine >= 0 && releaseLine !== ownerLine, `one line per reason: ${r.stderr}`);
     assert.match(r.stderr, /^.*\bbroken\b.*guard broken broke.*$/m);
     assert.match(r.stderr, /^.*\bgarbled\b.*$/m);
     const events = await k.events();
@@ -1029,12 +1048,23 @@ test('REQ-011-20 nyitl:<name> resolves to plugin-<name>/src/index.mjs beside the
       'node_modules/@nyitl/plugin-sneaky/src/index.mjs': "export default { name: 'sneaky', setup() {} };\n",
       'node_modules/plugin-sneaky/src/index.mjs': "export default { name: 'sneaky', setup() {} };\n",
     });
-    // optional: a missing first-party plugin is a warning.
-    await withRepo([{ module: 'nyitl:zz-absent', optional: true }], async (load) => {
-      const runtime = await load({ firstPartyDir: firstParty });
-      assert.ok(runtime.warnings.some((/** @type {string} */ w) => w.includes('zz-absent')), String(runtime.warnings));
-      await runtime.dispose();
-    });
+    // Declared in the configuration file: loadConfig never fails on a missing one; loadPlugins warns or raises.
+    for (const entry of [{ module: 'nyitl:zz-absent', optional: true }, 'nyitl:zz-absent']) {
+      const repo = await makeRepo({ files: { 'nyitl.config.mjs': `export default ${JSON.stringify({ plugins: [entry] })};\n` } });
+      try {
+        const config = await loadConfig(repo.dir, { firstPartyDir: firstParty });
+        const loading = loadPlugins(config, { repoRoot: repo.dir, firstPartyDir: firstParty });
+        if (typeof entry === 'string') {
+          await configError(loading, [/zz-absent/]);
+        } else {
+          const runtime = await loading;
+          assert.ok(runtime.warnings.some((/** @type {string} */ w) => w.includes('zz-absent')), String(runtime.warnings));
+          await runtime.dispose();
+        }
+      } finally {
+        await repo.cleanup();
+      }
+    }
   } finally {
     await rm(firstParty, { recursive: true, force: true });
   }
@@ -1067,7 +1097,7 @@ test('REQ-011-22 every file under a first-party plugin src/ is fingerprinted, ou
     // Inside the repository: through tamper.watch and the global deny.
     const inside = await makeRepo({
       files: {
-        'nyitl.config.mjs': "export default { plugins: ['nyitl:demo'] };\n",
+        'nyitl.config.mjs': "export default { plugins: [{ module: 'nyitl:demo', options: {} }] };\n",
         'vendor/plugin-demo/src/index.mjs': "export default { name: 'demo', setup() {} };\n",
         'vendor/plugin-demo/src/lib/helper.mjs': 'export const x = 1;\n',
       },
@@ -1076,6 +1106,7 @@ test('REQ-011-22 every file under a first-party plugin src/ is fingerprinted, ou
       const store = createStore(inside.dir);
       const config = await loadConfig(inside.dir, { firstPartyDir: join(inside.dir, 'vendor') });
       for (const f of ['vendor/plugin-demo/src/index.mjs', 'vendor/plugin-demo/src/lib/helper.mjs']) {
+        assert.ok(config.protectedPaths.includes(f), `${f} in protectedPaths ${config.protectedPaths}`);
         assert.ok(config.tamper.watch.includes(f), `${f} in tamper.watch ${config.tamper.watch}`);
         assert.ok(globalDeny({ config, goalPath: 'specs/GOAL.json', spec: SPEC }).includes(f), `${f} in the global deny`);
       }
@@ -1092,7 +1123,7 @@ test('REQ-011-22 every file under a first-party plugin src/ is fingerprinted, ou
 
 test('REQ-011-23 unknown top-level frontmatter keys are kept verbatim in frontmatter.extensions', () => {
   const plain = specText({ id: 'SPEC-001' });
-  assert.deepEqual(parseSpec(plain, 'specs/SPEC-001.md').frontmatter.extensions, {});
+  assert.deepEqual(parseSpec(plain, { path: 'specs/SPEC-001.md' }).frontmatter.extensions, {});
   const extended = withFrontmatter(plain, [
     'ticket: JIRA-1',
     'intake:',
@@ -1100,7 +1131,7 @@ test('REQ-011-23 unknown top-level frontmatter keys are kept verbatim in frontma
     `  hash: "sha256:${'a'.repeat(64)}"`,
     'strategy: { lenses: [], bestOf: false }',
   ]);
-  const fm = parseSpec(extended, 'specs/SPEC-001.md').frontmatter;
+  const fm = parseSpec(extended, { path: 'specs/SPEC-001.md' }).frontmatter;
   assert.deepEqual(fm.extensions, {
     ticket: 'JIRA-1',
     intake: { bundle: 'kitchen-2026', hash: `sha256:${'a'.repeat(64)}` },
@@ -1116,6 +1147,7 @@ test('REQ-011-24 the spec index skips specs/intake/ as it skips personas/ and sk
       'specs/SPEC-001.md': specText({ id: 'SPEC-001' }),
       'specs/intake/kitchen/brief.md': '# A client brief\n\nNot a spec at all.\n',
       'specs/intake/SPEC-099.md': specText({ id: 'SPEC-099' }),
+      'specs/intake/kitchen/SPEC-098.md': specText({ id: 'SPEC-098' }),
       'specs/personas/maria.md': '# Maria\n',
       'specs/skills/plan.md': '# A skill\n',
     },
@@ -1129,8 +1161,11 @@ test('REQ-011-24 the spec index skips specs/intake/ as it skips personas/ and sk
 });
 
 test('REQ-011-25 a command that throws or returns anything but an integer from 0 to 255 exits 1; a CommandRefusal prints only its message', async () => {
+  const refusal = new URL('../../../packages/core/src/index.mjs', import.meta.url).href;
   const commands = [
     { name: 'boom', act: 'throws' },
+    { name: 'own-refusal', act: 'refuse', refusal },
+    { name: 'undef', act: 'returns' },
     ...[['zero', 0], ['max', 255], ['over', 256], ['negative', -1], ['fraction', 3.5], ['text', 'three'], ['nothing', null]].map(([name, value]) => ({ name, act: 'returns', value })),
     { name: 'ask', act: 'tty' },
   ];
@@ -1138,15 +1173,19 @@ test('REQ-011-25 a command that throws or returns anything but an integer from 0
     const boom = await k.cli(['boom']);
     assert.equal(boom.code, 1);
     assert.match(boom.stderr, /the command broke/);
-    for (const [name, code] of /** @type {[string, number][]} */ ([['zero', 0], ['max', 255], ['over', 1], ['negative', 1], ['fraction', 1], ['text', 1], ['nothing', 1]])) {
+    for (const [name, code] of /** @type {[string, number][]} */ ([['zero', 0], ['max', 255], ['over', 1], ['negative', 1], ['fraction', 1], ['text', 1], ['nothing', 1], ['undef', 1]])) {
       const r = await k.cli([name]);
       assert.equal(r.code, code, `${name}: ${r.stderr}`);
       if (code === 1) assert.notEqual(r.stderr.trim(), '', `${name} explains itself`);
     }
-    const refused = await k.cli(['ask']);
-    assert.equal(refused.code, 1);
-    assert.equal(refused.stderr.trim().split('\n').length, 1, `one line: ${refused.stderr}`);
-    assert.doesNotMatch(refused.stderr, /^\s+at /m, 'no stack trace');
+    for (const name of ['ask', 'own-refusal']) {
+      const refused = await k.cli([name]);
+      assert.equal(refused.code, 1, name);
+      assert.notEqual(refused.stderr.trim(), '', `${name} says why`);
+      assert.equal(refused.stderr.trim().split('\n').length, 1, `${name}, one line: ${refused.stderr}`);
+      assert.doesNotMatch(refused.stderr, /^\s+at /m, `${name}: no stack trace`);
+    }
+    assert.match((await k.cli(['own-refusal'])).stderr, /refused for a reason/);
   });
 });
 
@@ -1169,9 +1208,17 @@ test('REQ-011-26 resume after a crash never imports a plugin file the crashed it
     await store.writeActiveIteration(await takeSnapshot({ repo: k.p.dir, store, config, spec: 'SPEC-001', iteration: 2 }));
     // The builder rewrote the plugin before the crash.
     await k.p.write('tools/kit.mjs', `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'imported');\nexport default { name: 'kit', setup() {} };\n`);
-    const r = await resumeGoal({ cwd: k.p.dir, log: () => {} });
+    /** @type {string[]} */
+    const logs = [];
+    const r = await resumeGoal({ cwd: k.p.dir, log: (/** @type {string} */ line) => logs.push(line) });
     assert.equal(existsSync(marker), false, `the builder's plugin never ran (exit ${r.exitCode}: ${r.message})`);
-    assert.ok(r.exitCode === 2 || (await k.p.read('tools/kit.mjs')) === original, `a tamper breaker, or the plugin restored: ${r.exitCode} ${r.message}`);
+    if (r.exitCode === 2) {
+      const after = await createStore(k.p.dir).readState();
+      assert.deepEqual([after.status, after.breakerReason], ['breaker', 'tamper'], r.message);
+    } else {
+      assert.equal(await k.p.read('tools/kit.mjs'), original, `restored: ${r.exitCode} ${r.message}`);
+      assert.ok(logs.some((l) => l.includes('tools/kit.mjs')), `the restore is logged: ${logs.join('\n')}`);
+    }
   });
 });
 
