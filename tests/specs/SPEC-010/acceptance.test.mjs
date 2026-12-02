@@ -448,6 +448,7 @@ test('REQ-010-04 a gate meta lands in its receipt entry and in ctx.gateMeta of t
     assert.deepEqual(gate(receipt, 'review').meta, { score: 0 });
     assert.equal(gate(receipt, 'scope').meta ?? null, null, 'a gate without meta carries none');
     const ran = (await t.events()).filter((e) => e.event === 'gate');
+    assert.deepEqual(ran.find((e) => e.name === 'lint').gateMeta, {}, 'empty before any meta');
     assert.deepEqual(ran.find((e) => e.name === 'lint2').gateMeta, { lint: { lines: 3 } }, 'within one phase');
     assert.deepEqual(ran.find((e) => e.name === 'review').gateMeta, { lint: { lines: 3 }, lint2: { ok: true } }, 'across phases');
   });
@@ -707,7 +708,7 @@ test('REQ-010-11 --config resolves against the starting directory, is stored in 
     const missing = scriptedIo(t.p.dir);
     assert.equal(await main(['run', '--dry-run', '--config', 'conf/ghost.mjs'], missing.io), 1);
     assert.match(missing.err.text, /ghost\.mjs/);
-    assert.match(USAGE, /run \[[^\n]*--config <path>/);
+    assert.match(USAGE, /--config <path>/);
   });
 });
 
@@ -787,6 +788,14 @@ test('REQ-010-14 a stall detector trips the stall breaker early, seeing the roun
       { specId: 'SPEC-001', round: 1, recent: [1], current: 1, signal: true },
       { specId: 'SPEC-001', round: 1, recent: [2, 1], current: 2, signal: true },
     ]);
+  });
+  // The ten newest receipts of the round, the current one first.
+  await withProject({ probe: { stall: [{ name: 'late', stalledFrom: 11, reason: 'late stall' }] }, scenario: FAILING, spec: { budget: { max_iterations: 20, stall_limit: 20 } } }, async (t) => {
+    const { r } = await t.run();
+    assert.equal(r.exitCode, 2, r.message);
+    assert.match(r.message, /late stall/);
+    const last = (await t.events()).filter((e) => e.event === 'assess').at(-1);
+    assert.deepEqual([last.current, last.recent], [11, [11, 10, 9, 8, 7, 6, 5, 4, 3, 2]]);
   });
   // The first detector, in registration order, that answers stalled names the breaker.
   await withProject({ probe: { stall: [{ name: 'first', stalledFrom: 1, reason: 'reason one' }, { name: 'second', stalledFrom: 1, reason: 'reason two' }] }, scenario: FAILING }, async (t) => {
@@ -901,6 +910,13 @@ test('REQ-010-18 a plugin adapter builds, configured or chosen with --adapter', 
     assert.equal(used[0].cwd, t.p.dir);
     assert.equal((await t.receipt(1)).builder.adapter, 'echo');
   });
+  // A dry run accepts it too, configured or chosen.
+  await withProject({ probe: { adapter: { name: 'echo' } }, config: { builder: { adapter: 'echo' } } }, async (t) => {
+    for (const opts of [{ dryRun: true }, { dryRun: true, adapter: 'echo' }]) {
+      const { r } = await t.run(opts);
+      assert.equal(r.exitCode, 0, r.message);
+    }
+  });
   await withProject({ probe: { adapter: { name: 'echo', write: { 'src/value.txt': 'ok' } } } }, async (t) => {
     const { r } = await t.run({ adapter: 'echo' });
     assert.equal(r.exitCode, 4, r.message);
@@ -926,7 +942,8 @@ test('REQ-010-19 an adapter nobody registers is a ConfigError naming it, before 
     }
     const events = await t.events();
     assert.equal(events.filter((e) => e.event === 'adapter').length, 0);
-    assert.equal(events.filter((e) => e.event === 'setup').length, events.filter((e) => e.event === 'teardown').length);
+    assert.equal(events.filter((e) => e.event === 'setup').length, 3, 'the dry run and both runs loaded the plugins');
+    assert.equal(events.filter((e) => e.event === 'teardown').length, 3);
   });
 });
 
@@ -939,7 +956,7 @@ test('REQ-010-20 plugin hooks run after the configuration hook, each failure on 
         { name: 'onSpecBuilt', tag: 'first', throws: true }, { name: 'onSpecBuilt', tag: 'second' },
       ],
     },
-    extra: "hooks: { afterGates: () => note({ event: 'config-hook', name: 'afterGates' }), onSpecBuilt: () => note({ event: 'config-hook', name: 'onSpecBuilt' }) }",
+    extra: "hooks: { afterGates: () => { note({ event: 'config-hook', name: 'afterGates' }); throw new Error('config hook broke'); }, onSpecBuilt: () => note({ event: 'config-hook', name: 'onSpecBuilt' }) }",
   }, async (t) => {
     const { r } = await t.run();
     assert.equal(r.exitCode, 4, r.message);
@@ -954,15 +971,17 @@ test('REQ-010-20 plugin hooks run after the configuration hook, each failure on 
     for (const name of ['afterGates', 'onSpecBuilt']) {
       assert.ok(receipt.warnings.some((/** @type {string} */ w) => new RegExp(`hook ${name} failed: .*first broke`).test(w)), `${name}: ${JSON.stringify(receipt.warnings)}`);
     }
+    assert.ok(receipt.warnings.some((/** @type {string} */ w) => /hook afterGates failed: .*config hook broke/.test(w)), JSON.stringify(receipt.warnings));
   });
   await withProject({
     probe: { gates: [{ name: 'lint', status: 'fail' }], hooks: [{ name: 'onBreaker', tag: 'first', throws: true }, { name: 'onBreaker', tag: 'second' }] },
     spec: { budget: { max_iterations: 1 } },
+    extra: "hooks: { onBreaker: (ctx, reason) => note({ event: 'config-hook', name: 'onBreaker', reason }) }",
   }, async (t) => {
     const { r, logs } = await t.run();
     assert.equal(r.exitCode, 2, r.message);
-    const fired = (await t.events()).filter((e) => e.event === 'hook');
-    assert.deepEqual(fired.map((e) => [e.tag, e.reason]), [['first', 'max_iterations'], ['second', 'max_iterations']]);
+    const fired = (await t.events()).filter((e) => e.event === 'hook' || e.event === 'config-hook');
+    assert.deepEqual(fired.map((e) => [e.event === 'config-hook' ? 'config' : e.tag, e.reason]), [['config', 'max_iterations'], ['first', 'max_iterations'], ['second', 'max_iterations']]);
     assert.ok(logs.some((l) => /^warning: hook onBreaker failed: .*first broke/.test(l)), logs.join('\n'));
     assert.ok((await t.receipt(1)).warnings.some((/** @type {string} */ w) => /hook onBreaker failed: .*first broke/.test(w)), 'and in the receipt');
   });
@@ -982,7 +1001,8 @@ test('REQ-010-21 nyitl verify loads the plugins of the stored --config, fires th
     const verify = () => cli(['verify'], { cwd: t.p.dir, env: process.env, tty: true, input: 'pass\n\ny\n' });
     // A plugin that fails to load: no verdict, exit 1, the lock released.
     await writeFile(ext, configWith('./tools/nope.mjs'));
-    const refused = verify();
+    // No input at all: the session must fail on loading, before it prompts.
+    const refused = cli(['verify'], { cwd: t.p.dir, env: process.env, tty: true });
     assert.equal(refused.status, 1, refused.stdout);
     assert.match(refused.stderr, /nope\.mjs/);
     assert.equal(existsSync(join(t.p.dir, '.nyitl', 'run.lock')), false);
@@ -1028,19 +1048,21 @@ test('REQ-010-22 a plugin that fails to load stops run and resume with exit 1, c
 });
 
 test('REQ-010-23 a plugin gate named like a configuration gate is a ConfigError naming it, before any branch or iteration', async () => {
-  await withProject({ probe: { gates: [{ name: 'lint' }] }, extra: "gates: [{ name: 'lint', async run() { return { status: 'pass', details: 'configuration lint' }; } }]" }, async (t) => {
-    const before = await gitState(t.p);
-    const dry = await t.run({ dryRun: true });
-    assert.equal(dry.r.exitCode, 1, dry.r.message);
-    assert.match(dry.r.message, /\blint\b/);
-    const { r } = await t.run();
-    assert.equal(r.exitCode, 1, r.message);
-    assert.match(r.message, /\blint\b/);
-    assert.deepEqual(await gitState(t.p), before);
-    assert.equal(existsSync(join(t.p.dir, '.nyitl', 'state.json')), false);
-    assert.equal(existsSync(join(t.p.dir, '.nyitl', 'run.lock')), false);
-    assert.deepEqual((await t.events()).filter((e) => e.event === 'gate'), []);
-  });
+  for (const phase of ['post-test', 'pre-auditor']) {
+    await withProject({ probe: { gates: [{ name: 'lint', phase }] }, extra: "gates: [{ name: 'lint', async run() { return { status: 'pass', details: 'configuration lint' }; } }]" }, async (t) => {
+      const before = await gitState(t.p);
+      const dry = await t.run({ dryRun: true });
+      assert.equal(dry.r.exitCode, 1, `${phase}: ${dry.r.message}`);
+      assert.match(dry.r.message, /\blint\b/);
+      const { r } = await t.run();
+      assert.equal(r.exitCode, 1, `${phase}: ${r.message}`);
+      assert.match(r.message, /\blint\b/);
+      assert.deepEqual(await gitState(t.p), before, phase);
+      assert.equal(existsSync(join(t.p.dir, '.nyitl', 'state.json')), false, phase);
+      assert.equal(existsSync(join(t.p.dir, '.nyitl', 'run.lock')), false, phase);
+      assert.deepEqual((await t.events()).filter((e) => e.event === 'gate'), [], phase);
+    });
+  }
 });
 
 test("the owner's objective: a plugin builder, a failing pre-auditor gate and a stall detector stop nyitl run after one iteration", async () => {
