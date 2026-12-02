@@ -2,7 +2,7 @@
 id: SPEC-011
 title: Plugin commands, run guards and first-party plugins
 kind: task
-status: draft
+status: ready
 depends_on: ["SPEC-010"]
 context_files: []
 commit:
@@ -67,4 +67,4 @@ Design: `docs/superpowers/specs/2026-11-25-intake-approval-planner-design.md`, s
 
 ## Human verification
 
-**Objective:** TODO(human)
+**Objective:** On a throwaway repo I declare in `nyitl.config.mjs` a plugin module that registers a command `hello`, which prints its arguments and returns 3, and a run guard `freeze` that blocks with the reason `release freeze`. I run `nyitl hello world` and see it print `world` and exit with code 3, and I run `nyitl frobnicate` and see `hello` listed with its summary. Then I run `nyitl run` and see it exit 1 with the reason `release freeze`, without creating the `nyitl/` branch.

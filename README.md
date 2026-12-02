@@ -74,7 +74,7 @@ The hand-built bootstrap core (loop, gates, goal runner, pause and resume, human
 | SPEC-008 | Plugin registry and ESM plugin loader: `ready`, with its locked tests and the owner's objective |
 | SPEC-009 | Binary plugins over NDJSON: `ready`, with its locked tests and the owner's objective |
 | SPEC-010 | Plugins in the loop, the goal runner and the CLI: `ready`, with its locked tests and the owner's objective |
-| SPEC-011 | Plugin commands and run guards |
+| SPEC-011 | Plugin commands, run guards and first-party plugins: `ready`, with its locked tests and the owner's objective |
 | SPEC-012…015 | Intake bundles: drawings and documents, client approval, read-only planner |
 | SPEC-016…017 | Seeded persona generation and variance with a temperature |
 | SPEC-018…025 | Orchestration strategies, all opt-in: auditor lenses, attempt workspaces, best-of-N, parallel lanes, planner council, verbatim brief, per-spec strategy, strategy report |
