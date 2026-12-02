@@ -22,12 +22,13 @@ import * as core from '../../../packages/core/src/index.mjs';
 import { main, USAGE } from '../../../packages/cli/src/main.mjs';
 
 const { createPluginRegistry, loadPlugins, loadConfig, ConfigError, CommandRefusal, parseSpec, loadSpecIndex } = /** @type {any} */ (core);
-const { runGoal, resumeGoal, takeSnapshot, checkTamper, globalDeny, createStore } = /** @type {any} */ (core);
+const { runGoal, resumeGoal, takeSnapshot, checkTamper, globalDeny, createStore, newState, newSpecState } = /** @type {any} */ (core);
 
 const BIN = fileURLToPath(new URL('../../../packages/cli/bin/nyitl.mjs', import.meta.url));
 const PACKAGES = fileURLToPath(new URL('../../../packages/', import.meta.url));
 const OK = 'test "$(cat src/value.txt 2>/dev/null)" = ok';
 const RESERVED = ['init', 'run', 'pause', 'resume', 'status', 'verify', 'watch', 'ui', 'report', 'help'];
+const RUN_OPTIONS = { goalPath: 'specs/GOAL.json', targetSpec: null, adapter: null, maxIterations: null, maxUsd: null };
 /** A spec as globalDeny reads it. */
 const SPEC = /** @type {any} */ ({ parsed: { frontmatter: { context_files: [] } } });
 
@@ -75,6 +76,8 @@ const ACTS = {
       runtimeFrozen: Object.isFrozen(ctx.runtime),
       runtimeHasDispose: 'dispose' in ctx.runtime,
       runtimeCommands: Object.keys(ctx.runtime.commands).sort(),
+      runtimeKeys: Object.keys(ctx.runtime).sort(),
+      runtimeAdapter: ctx.runtime.adapters ? typeof ctx.runtime.adapters['kit-adapter'] : null,
       repoRoot: ctx.repoRoot,
       specsDir: ctx.specsDir,
       argv: ctx.argv,
@@ -166,6 +169,9 @@ async function guard(ctx, g, log) {
     repoRoot: ctx.repoRoot,
     specsDir: ctx.specsDir,
     mutators: mutators(ctx),
+    gitKeys: ctx.git ? Object.keys(ctx.git).sort() : null,
+    gitIdent: ctx.git && ctx.git.authorIdent ? await ctx.git.authorIdent() : null,
+    gitFiles: ctx.git && ctx.git.lsFiles ? (await ctx.git.lsFiles()).map((f) => f.path).includes('tools/kit.mjs') : null,
     locked: existsSync(join(ctx.repoRoot, '.nyitl', 'run.lock')),
     head: readFileSync(join(ctx.repoRoot, '.git', 'HEAD'), 'utf8').trim(),
   });
@@ -421,20 +427,26 @@ test('REQ-011-01 the registry takes commands and run guards, and the runtime exp
 });
 
 test('REQ-011-02 a reserved or malformed command name is a ConfigError naming it, while persona is allowed', async () => {
-  for (const name of [...RESERVED, 'Hello', '1x', 'a b', '-x', 'x_y']) {
+  const bad = [...RESERVED, 'Hello', '1x', 'a b', '-x', 'x_y', '', '__proto__'];
+  for (const name of bad) {
+    assert.throws(() => createPluginRegistry().registerCommand(name, command()), ConfigError, `registry: ${JSON.stringify(name)}`);
+  }
+  for (const name of bad.filter((n) => n !== '')) {
     await withRepo([inline('p', (r) => r.registerCommand(name, command()))], async (load) => {
-      await configError(load(), [new RegExp(name.replace(/[-]/g, '\\-'))]);
+      await configError(load(), [new RegExp(name.replace(/[-_]/g, '\\$&'))]);
     });
   }
-  await withRepo([inline('p', (r) => r.registerCommand('', command()))], async (load) => configError(load()));
-  await withRepo([inline('p', (r) => r.registerCommand('persona', command()))], async (load) => {
-    const runtime = await load();
-    assert.ok(runtime.commands.persona);
-    await runtime.dispose();
-  });
+  const registry = createPluginRegistry();
+  registry.registerCommand('persona', command());
+  assert.ok(registry.snapshot().commands.persona);
 });
 
 test('REQ-011-03 a command or run guard name registered twice is a ConfigError naming the plugin, the capability and the name', async () => {
+  const registry = createPluginRegistry();
+  registry.registerCommand('hello', command());
+  registry.registerRunGuard(runGuard('freeze'));
+  assert.throws(() => registry.registerCommand('hello', command()), ConfigError);
+  assert.throws(() => registry.registerRunGuard(runGuard('freeze')), ConfigError);
   await withRepo([
     inline('alpha', (r) => r.registerCommand('hello', command())),
     inline('beta', (r) => r.registerCommand('hello', command())),
@@ -447,28 +459,38 @@ test('REQ-011-03 a command or run guard name registered twice is a ConfigError n
     inline('alpha', (r) => r.registerRunGuard(runGuard('freeze'))),
     inline('beta', (r) => r.registerRunGuard(runGuard('freeze'))),
   ], async (load) => configError(load(), [/beta/, /guard/i, /freeze/]));
+  await withRepo([inline('alpha', (r) => {
+    r.registerRunGuard(runGuard('freeze'));
+    r.registerRunGuard(runGuard('freeze'));
+  })], async (load) => configError(load(), [/alpha/, /guard/i, /freeze/]));
 });
 
 test('REQ-011-04 a command without a summary or run, or a run guard without a name or check, is a ConfigError', async () => {
   const bad = [
     (/** @type {any} */ r) => r.registerCommand('hello', { run: async () => 0 }),
     (/** @type {any} */ r) => r.registerCommand('hello', { summary: '   ', run: async () => 0 }),
+    (/** @type {any} */ r) => r.registerCommand('hello', { summary: null, run: async () => 0 }),
+    (/** @type {any} */ r) => r.registerCommand('hello', { summary: 42, run: async () => 0 }),
     (/** @type {any} */ r) => r.registerCommand('hello', { summary: 'says hello' }),
     (/** @type {any} */ r) => r.registerCommand('hello', { summary: 'says hello', run: 'nope' }),
+    (/** @type {any} */ r) => r.registerCommand('hello', null),
     (/** @type {any} */ r) => r.registerRunGuard({ check: async () => ({ ok: true }) }),
     (/** @type {any} */ r) => r.registerRunGuard({ name: ' ', check: async () => ({ ok: true }) }),
+    (/** @type {any} */ r) => r.registerRunGuard({ name: 7, check: async () => ({ ok: true }) }),
     (/** @type {any} */ r) => r.registerRunGuard({ name: 'freeze' }),
     (/** @type {any} */ r) => r.registerRunGuard({ name: 'freeze', check: true }),
+    (/** @type {any} */ r) => r.registerRunGuard(null),
   ];
   for (const [i, setup] of bad.entries()) {
+    assert.throws(() => setup(createPluginRegistry()), ConfigError, `registry case ${i}`);
     await withRepo([inline('p', setup)], async (load) => {
-      await assert.rejects(load(), ConfigError, `case ${i}`);
+      await assert.rejects(load(), ConfigError, `load case ${i}`);
     });
   }
 });
 
 test('REQ-011-05 the CLI dispatches a plugin command, honouring --config and disposing of the plugins whatever the outcome', async () => {
-  await withKit({ kit: null }, async (k) => {
+  await withKit({ kit: null, files: { 'sub/.keep': '' } }, async (k) => {
     // The command exists only in the --config file, outside the repository.
     const ext = join(k.out, 'extra.config.mjs');
     const kit = { module: './tools/kit.mjs', options: { out: k.out, commands: [{ name: 'hello', act: 'echo', code: 3 }, { name: 'boom', act: 'throws' }] } };
@@ -481,13 +503,30 @@ test('REQ-011-05 the CLI dispatches a plugin command, honouring --config and dis
     assert.equal(joined.stdout, 'c\n');
     const after = await k.cli(['hello', '--config', ext, 'd', '--', '--config', 'later.mjs']);
     assert.equal(after.code, 3, after.stderr);
-    assert.match(after.stdout, /^d .*--config later\.mjs\n$/, 'a --config after -- belongs to the command');
-    const events = await k.events();
-    assert.equal(events.filter((e) => e.event === 'teardown').length, 3);
+    assert.equal(after.stdout, 'd -- --config later.mjs\n', 'the -- and what follows reach the command unchanged');
+    // A relative --config resolves against the current directory, as run does.
+    await k.p.write('conf/extra.mjs', `export default ${JSON.stringify({ plugins: [kit] })};\n`);
+    await k.p.git('add', 'conf/extra.mjs');
+    await k.p.git('commit', '-qm', 'test: add a configuration file');
+    const relative = await k.cli(['hello', '--config', '../conf/extra.mjs', 'e'], { cwd: join(k.p.dir, 'sub') });
+    assert.equal(relative.code, 3, relative.stderr);
+    assert.equal(relative.stdout, 'e\n');
+    const before = (await k.events()).filter((e) => e.event === 'teardown').length;
+    assert.equal(before, 4, 'one load and one dispose per command');
     const failed = await k.cli(['boom', '--config', ext]);
     assert.equal(failed.code, 1);
-    assert.equal((await k.events()).filter((e) => e.event === 'teardown').length, 4, 'disposed after a failure too');
-    // A configuration that fails to load: exit 1 with its message.
+    assert.equal((await k.events()).filter((e) => e.event === 'teardown').length, before + 1, 'disposed after a failure too');
+    // A --config without a path exits 1.
+    for (const argv of [['hello', '--config'], ['hello', '--config=']]) {
+      const r = await k.cli(argv);
+      assert.equal(r.code, 1, argv.join(' '));
+      assert.equal(r.stdout, '');
+    }
+    // A configuration or a plugin that fails to load: exit 1 with its message.
+    await writeFile(ext, `export default ${JSON.stringify({ plugins: [kit, { module: './tools/missing.mjs' }] })};\n`);
+    const missing = await k.cli(['hello', '--config', ext]);
+    assert.equal(missing.code, 1);
+    assert.match(missing.stderr, /missing\.mjs/);
     await writeFile(ext, 'export default { nope: true };\n');
     const broken = await k.cli(['hello', '--config', ext]);
     assert.equal(broken.code, 1);
@@ -518,14 +557,20 @@ test('REQ-011-05 plugin commands read the user configuration unless NYITL_NO_USE
   }
 });
 
-test('REQ-011-06 an unknown command prints the usage and every plugin command with its summary, and exits 1', async () => {
+test('REQ-011-06 an unknown command prints the usage and every plugin command with its summary, disposes of the plugins and exits 1', async () => {
   await withKit({ kit: { commands: [{ name: 'hello', act: 'echo', summary: 'says hello' }, { name: 'tidy-up', act: 'echo', summary: 'tidies up' }] } }, async (k) => {
-    const r = await k.cli(['frobnicate']);
-    assert.equal(r.code, 1);
-    assert.equal(r.stdout, '');
-    assert.ok(r.stderr.includes(USAGE.split('\n')[0]), r.stderr);
-    assert.match(r.stderr, /^.*\bhello\b.*says hello.*$/m);
-    assert.match(r.stderr, /^.*\btidy-up\b.*tidies up.*$/m);
+    let teardowns = 0;
+    // Names that a plain-object lookup would find on Object.prototype are unknown too.
+    for (const name of ['frobnicate', 'constructor', 'toString', '__proto__']) {
+      const r = await k.cli([name]);
+      assert.equal(r.code, 1, name);
+      assert.equal(r.stdout, '', name);
+      assert.ok(r.stderr.includes(USAGE.split('\n')[0]), `${name}: ${r.stderr}`);
+      assert.match(r.stderr, /^.*\bhello\b.*says hello.*$/m, name);
+      assert.match(r.stderr, /^.*\btidy-up\b.*tidies up.*$/m, name);
+      teardowns += 1;
+      assert.equal((await k.events()).filter((e) => e.event === 'teardown').length, teardowns, `${name}: the plugins are disposed`);
+    }
   });
   const outside = await tempDir('nyitl-plain-');
   try {
@@ -542,6 +587,7 @@ test('REQ-011-07 nyitl persona goes to a plugin that registers it, and to the SP
     const r = await k.cli(['persona', 'list']);
     assert.equal(r.code, 1);
     assert.match(r.stderr, /SPEC-006/);
+    assert.equal((await k.events()).filter((e) => e.event === 'teardown').length, 1, 'the stub path disposes of the plugins');
   });
   await withKit({ kit: { commands: [{ name: 'persona', act: 'echo' }] } }, async (k) => {
     const r = await k.cli(['persona', 'list']);
@@ -551,8 +597,9 @@ test('REQ-011-07 nyitl persona goes to a plugin that registers it, and to the SP
 });
 
 test('REQ-011-08 a command gets a frozen context with paths, argv, options, frozen config, io, adapters, the spec index, the runtime, git and human', async () => {
-  await withKit({ kit: { flavour: 'mild', adapter: 'kit-adapter', commands: [{ name: 'inspect', act: 'ctx' }] } }, async (k) => {
-    const r = await k.cli(['inspect', 'x', 'y']);
+  await withKit({ kit: { flavour: 'mild', adapter: 'kit-adapter', commands: [{ name: 'inspect', act: 'ctx' }] }, files: { 'src/.keep': '' } }, async (k) => {
+    // Started from a subdirectory: the paths still name the repository.
+    const r = await k.cli(['inspect', 'x', 'y'], { cwd: join(k.p.dir, 'src') });
     assert.equal(r.code, 0, r.stderr);
     const ctx = (await k.events()).find((e) => e.event === 'ctx');
     for (const key of ['repoRoot', 'specsDir', 'argv', 'options', 'config', 'io', 'signal', 'getAdapter', 'loadSpecIndex', 'runtime', 'git', 'human']) {
@@ -563,6 +610,10 @@ test('REQ-011-08 a command gets a frozen context with paths, argv, options, froz
     assert.equal(ctx.runtimeFrozen, true);
     assert.equal(ctx.runtimeHasDispose, false);
     assert.deepEqual(ctx.runtimeCommands, ['inspect']);
+    for (const key of ['adapters', 'commands', 'compressors', 'decision', 'gates', 'hooks', 'runGuards', 'stallDetectors', 'warnings']) {
+      assert.ok(ctx.runtimeKeys.includes(key), `runtime.${key} in ${ctx.runtimeKeys}`);
+    }
+    assert.equal(ctx.runtimeAdapter, 'function');
     assert.equal(ctx.repoRoot, k.p.dir);
     assert.equal(ctx.specsDir, join(k.p.dir, 'specs'));
     assert.deepEqual(ctx.argv, ['x', 'y']);
@@ -578,6 +629,25 @@ test('REQ-011-08 a command gets a frozen context with paths, argv, options, froz
     assert.ok(ctx.humanKeys.includes('requireTty') && ctx.humanKeys.includes('withRunLock'), String(ctx.humanKeys));
     assert.ok(!ctx.humanKeys.includes('commitPaths'), 'commitPaths lives on the lock handle only');
   });
+  // A configured specs folder: specsDir and the index follow it.
+  const out = await tempDir('nyitl-events-');
+  const repo = await makeRepo({
+    files: {
+      'nyitl.config.mjs': `export default ${JSON.stringify({ paths: { specs: 'reqs' }, plugins: [{ module: './tools/kit.mjs', options: { out, commands: [{ name: 'inspect', act: 'ctx' }] } }] })};\n`,
+      'tools/kit.mjs': KIT,
+      'reqs/SPEC-007.md': specText({ id: 'SPEC-007' }),
+    },
+  });
+  try {
+    const r = await nyitl(repo.dir, ['inspect']);
+    assert.equal(r.code, 0, r.stderr);
+    const ctx = (await eventsIn(out)).find((e) => e.event === 'ctx');
+    assert.equal(ctx.specsDir, join(repo.dir, 'reqs'));
+    assert.deepEqual(ctx.index, ['SPEC-007']);
+  } finally {
+    await repo.cleanup();
+    await rm(out, { recursive: true, force: true });
+  }
 });
 
 test('REQ-011-08 a command signal aborts on SIGINT', async () => {
@@ -586,16 +656,24 @@ test('REQ-011-08 a command signal aborts on SIGINT', async () => {
     const kit = { module: './tools/kit.mjs', options: { out: k.out, commands: [{ name: 'wait', act: 'wait', ready }] } };
     await k.p.write('nyitl.config.mjs', (await k.p.read('nyitl.config.mjs')).replace('"plugins": []', `"plugins": ${JSON.stringify([kit])}`));
     await k.p.git('commit', '-qam', 'test: declare the kit');
-    const child = spawn(process.execPath, [BIN, 'wait'], { cwd: k.p.dir, stdio: 'ignore' });
+    const child = spawn(process.execPath, [BIN, 'wait'], { cwd: k.p.dir, stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    /** @type {Promise<{code: number|null, signal: string|null}>} */
     const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+    const alive = () => child.exitCode === null && child.signalCode === null;
     try {
-      for (let i = 0; i < 400 && !existsSync(ready); i++) await sleep(25);
-      assert.ok(existsSync(ready), 'the command started');
+      for (let i = 0; i < 400 && !existsSync(ready) && alive(); i++) await sleep(25);
+      assert.ok(existsSync(ready), `the command started: ${stderr}`);
       child.kill('SIGINT');
-      assert.deepEqual(await exited, { code: 130, signal: null });
+      const outcome = await Promise.race([exited, sleep(15000).then(() => 'still running')]);
+      assert.deepEqual(outcome, { code: 130, signal: null }, stderr);
       assert.ok((await k.events()).some((e) => e.event === 'teardown'), 'disposed after the interrupt');
     } finally {
-      child.kill('SIGKILL');
+      if (alive()) {
+        child.kill('SIGKILL');
+        await exited;
+      }
     }
   });
 });
@@ -603,7 +681,7 @@ test('REQ-011-08 a command signal aborts on SIGINT', async () => {
 test('REQ-011-09 the git helpers list files with modes, the status with renames and quotepath off, and the author identity', async () => {
   await withKit({
     kit: { commands: [{ name: 'look', act: 'git', paths: ['a.txt'] }] },
-    files: { 'a.txt': 'a\n', 'b.txt': 'b\n', 'run.sh': '#!/bin/sh\n' },
+    files: { 'a.txt': 'a\n', 'b.txt': 'b\n', 'run.sh': '#!/bin/sh\n', 'dir/my file.txt': 'spaced\n' },
   }, async (k) => {
     await chmod(join(k.p.dir, 'run.sh'), 0o755);
     await k.p.git('add', 'run.sh');
@@ -612,30 +690,39 @@ test('REQ-011-09 the git helpers list files with modes, the status with renames 
     await k.p.write('a.txt', 'changed\n');
     await k.p.write('new file.txt', 'n\n');
     await k.p.write('é.txt', 'e\n');
+    await k.p.write('nested/u.txt', 'u\n');
     const r = await k.cli(['look']);
     assert.equal(r.code, 0, r.stderr);
     const g = (await k.events()).find((e) => e.event === 'git');
-    assert.ok(g.all.some((/** @type {any} */ f) => f.path === 'run.sh' && f.mode === '100755'), JSON.stringify(g.all));
-    assert.ok(g.all.some((/** @type {any} */ f) => f.path === 'a.txt' && f.mode === '100644'));
-    assert.ok(g.all.some((/** @type {any} */ f) => f.path === 'c.txt') && !g.all.some((/** @type {any} */ f) => f.path === 'b.txt'), 'the index after the rename');
+    const modes = new Map(g.all.map((/** @type {any} */ f) => [f.path, f.mode]));
+    assert.equal(modes.get('run.sh'), '100755');
+    assert.equal(modes.get('a.txt'), '100644');
+    assert.equal(modes.get('dir/my file.txt'), '100644', 'a tracked path with a space');
+    assert.ok(modes.has('c.txt') && !modes.has('b.txt'), 'the index after the rename');
     assert.deepEqual(g.some, [{ path: 'a.txt', mode: '100644' }]);
-    const byPath = new Map(g.status.map((/** @type {any} */ s) => [s.path, s.code]));
-    assert.equal(byPath.get('c.txt'), 'R ');
-    assert.equal(byPath.has('b.txt'), false, 'a rename reports its new path only');
-    assert.equal(byPath.get('a.txt'), ' M');
-    assert.equal(byPath.get('new file.txt'), '??');
-    assert.equal(byPath.get('é.txt'), '??', 'quotepath off');
+    assert.deepEqual(g.status.map((/** @type {any} */ e) => `${e.path}\t${e.code}`).sort(), [
+      'a.txt\t M', 'c.txt\tR ', 'nested/u.txt\t??', 'new file.txt\t??', 'é.txt\t??',
+    ], 'a rename reports its new path only; -uall lists untracked files one by one; quotepath off');
     assert.deepEqual(g.statusSome, [{ code: ' M', path: 'a.txt' }]);
     assert.equal(g.ident, 'Test User <test@example.com>');
   });
-  // No identity at all: null.
-  await withKit({ kit: { commands: [{ name: 'look', act: 'git', paths: [] }] } }, async (k) => {
+  // The identity comes from git, environment included; with none at all it is null.
+  await withKit({ kit: { commands: [{ name: 'look', act: 'git' }] } }, async (k) => {
     await k.p.git('config', '--unset', 'user.name');
     await k.p.git('config', '--unset', 'user.email');
     await k.p.git('config', 'user.useConfigOnly', 'true');
+    process.env.GIT_AUTHOR_NAME = 'Env Author';
+    process.env.GIT_AUTHOR_EMAIL = 'env@example.com';
+    try {
+      const r = await k.cli(['look']);
+      assert.equal(r.code, 0, r.stderr);
+    } finally {
+      delete process.env.GIT_AUTHOR_NAME;
+      delete process.env.GIT_AUTHOR_EMAIL;
+    }
     const r = await k.cli(['look']);
     assert.equal(r.code, 0, r.stderr);
-    assert.equal((await k.events()).find((e) => e.event === 'git').ident, null);
+    assert.deepEqual((await k.events()).filter((e) => e.event === 'git').map((e) => e.ident), ['Env Author <env@example.com>', null]);
   });
 });
 
@@ -664,6 +751,7 @@ test('REQ-011-11 human.withRunLock holds the run lock around fn, resolves with i
     assert.equal(existsSync(lockFile), false);
     const thrown = await k.cli(['locked-throws']);
     assert.equal(thrown.code, 1);
+    assert.match(thrown.stderr, /trouble inside the lock/, 'the error of fn propagates');
     assert.equal(existsSync(lockFile), false, 'released after a throw');
     // A stale lock, left by a dead process, is taken over as run does.
     const dead = spawnSync(process.execPath, ['-e', '']).pid;
@@ -690,13 +778,22 @@ test('REQ-011-12 human.withRunLock rejects with a LockHeldError, without calling
       assert.equal(events.find((e) => e.event === 'lock-error').name, 'LockHeldError');
       assert.equal(await readFile(lockFile, 'utf8'), content, 'the holder keeps its lock');
     } finally {
+      const gone = new Promise((resolve) => holder.on('exit', resolve));
       holder.kill('SIGKILL');
+      await gone;
     }
   });
 });
 
 test('REQ-011-13 commitPaths stages exactly its paths, deletions included, commits with the hooks on, honours commit.sign and returns the SHA', async () => {
   const message = 'docs: add a note\n\nThe body of the note.';
+  /** A signing program that always fails, wherever git looks for it. @param {string} dir */
+  const failingSigner = async (dir) => {
+    const file = join(dir, 'failing-signer');
+    await writeFile(file, '#!/bin/sh\nexit 1\n');
+    await chmod(file, 0o755);
+    return file;
+  };
   await withKit({
     kit: { commands: [{ name: 'note', act: 'commit', write: { 'notes/a.md': '# A\n' }, paths: ['notes/a.md', 'old.md'], message }] },
     files: { 'old.md': 'old\n' },
@@ -707,7 +804,7 @@ test('REQ-011-13 commitPaths stages exactly its paths, deletions included, commi
     await hook(k.p, 'commit-msg', `echo commit-msg >> '${marks}'`);
     // A signing setup that would fail: commit.sign false must pass --no-gpg-sign.
     await k.p.git('config', 'commit.gpgsign', 'true');
-    await k.p.git('config', 'gpg.program', '/bin/false');
+    await k.p.git('config', 'gpg.program', await failingSigner(k.out));
     await rm(join(k.p.dir, 'old.md'));
     await k.p.write('stray.txt', 'not part of the commit\n');
     const before = await k.p.git('rev-parse', 'HEAD');
@@ -722,19 +819,33 @@ test('REQ-011-13 commitPaths stages exactly its paths, deletions included, commi
     assert.equal(await readFile(marks, 'utf8'), 'pre-commit\ncommit-msg\n');
     assert.equal(await k.p.git('status', '--porcelain', '--untracked-files=all'), '?? stray.txt');
   });
-  // commit.sign true passes -S: with a failing gpg the commit fails and nothing stays staged.
-  await withKit({
-    kit: { commands: [{ name: 'note', act: 'commit', write: { 'notes/a.md': '# A\n' }, paths: ['notes/a.md'], message }] },
-    config: { commit: { sign: true } },
-  }, async (k) => {
-    await k.p.git('config', 'gpg.program', '/bin/false');
-    const before = await k.p.git('rev-parse', 'HEAD');
-    const r = await k.cli(['note']);
-    assert.equal(r.code, 2, r.stderr);
-    assert.ok((await k.events()).some((e) => e.event === 'refused'));
-    assert.equal(await k.p.git('rev-parse', 'HEAD'), before);
-    assert.equal(await k.p.git('diff', '--cached', '--name-only'), '');
-  });
+  // true passes -S; auto passes nothing, so git's own commit.gpgsign decides.
+  const cases = [
+    { sign: true, gpgsign: 'false', commits: false },
+    { sign: 'auto', gpgsign: 'false', commits: true },
+    { sign: 'auto', gpgsign: 'true', commits: false },
+  ];
+  for (const c of cases) {
+    await withKit({
+      kit: { commands: [{ name: 'note', act: 'commit', write: { 'notes/a.md': '# A\n' }, paths: ['notes/a.md'], message }] },
+      config: { commit: { sign: c.sign } },
+    }, async (k) => {
+      await k.p.git('config', 'commit.gpgsign', c.gpgsign);
+      await k.p.git('config', 'gpg.program', await failingSigner(k.out));
+      const before = await k.p.git('rev-parse', 'HEAD');
+      const r = await k.cli(['note']);
+      const label = `sign ${c.sign}, commit.gpgsign ${c.gpgsign}`;
+      if (c.commits) {
+        assert.equal(r.code, 0, `${label}: ${r.stderr}`);
+        assert.equal(await k.p.git('log', '-1', '--format=%G?'), 'N', label);
+      } else {
+        assert.equal(r.code, 2, `${label}: ${r.stderr}`);
+        assert.ok((await k.events()).some((e) => e.event === 'refused'), label);
+        assert.equal(await k.p.git('rev-parse', 'HEAD'), before, label);
+        assert.equal(await k.p.git('diff', '--cached', '--name-only'), '', label);
+      }
+    });
+  }
 });
 
 test('REQ-011-14 commitPaths refuses, naming it, when a path outside its paths is staged, and stages nothing', async () => {
@@ -753,11 +864,13 @@ test('REQ-011-14 commitPaths refuses, naming it, when a path outside its paths i
 
 test('REQ-011-15 a failed commitPaths commit unstages its paths and rejects with the hook output', async () => {
   await withKit({ kit: { commands: [{ name: 'note', act: 'commit', write: { 'notes/a.md': '# A\n' }, paths: ['notes/a.md'], message: 'docs: add a note' }] } }, async (k) => {
-    await hook(k.p, 'pre-commit', 'echo "the hook says no" >&2; exit 1');
+    await hook(k.p, 'pre-commit', 'echo "the linter found trouble"; echo "the hook says no" >&2; exit 1');
     const before = await k.p.git('rev-parse', 'HEAD');
     const r = await k.cli(['note']);
     assert.equal(r.code, 2, r.stderr);
-    assert.match((await k.events()).find((e) => e.event === 'refused').message, /the hook says no/);
+    const refusal = (await k.events()).find((e) => e.event === 'refused').message;
+    assert.match(refusal, /the hook says no/);
+    assert.match(refusal, /the linter found trouble/, 'the hook stdout too');
     assert.equal(await k.p.git('rev-parse', 'HEAD'), before);
     assert.equal(await k.p.git('diff', '--cached', '--name-only'), '');
     assert.equal(await k.p.read('notes/a.md'), '# A\n', 'the work stays in the tree');
@@ -801,6 +914,9 @@ test('REQ-011-17 run calls every guard under the lock, before the branch, with t
     assert.deepEqual(g.extensions, [{ ticket: 'JIRA-1' }, {}]);
     assert.deepEqual(g.index, ['SPEC-001', 'SPEC-002', 'SPEC-003', 'SPEC-004']);
     assert.equal(g.goal, 'GOAL-test');
+    assert.deepEqual(g.gitKeys, ['authorIdent', 'lsFiles', 'status']);
+    assert.equal(g.gitIdent, 'Test User <test@example.com>');
+    assert.equal(g.gitFiles, true, 'git.lsFiles works in a guard');
     assert.equal(g.repoRoot, k.p.dir);
     assert.equal(g.specsDir, join(k.p.dir, 'specs'));
     assert.equal(g.locked, true, 'under the lock');
@@ -876,11 +992,13 @@ test('REQ-011-19 every guard runs, each reason is printed with its guard, and a 
     assert.equal(existsSync(join(k.p.dir, '.nyitl', 'run.lock')), false);
   });
   // A malformed answer alone blocks: guards fail closed.
-  await withKit({ kit: { guards: [{ name: 'garbled', act: 'malformed' }] } }, async (k) => {
-    const r = await runGoal({ cwd: k.p.dir, log: () => {}, dryRun: true });
-    assert.equal(r.exitCode, 1, r.message);
-    assert.match(r.message, /garbled/);
-  });
+  for (const g of [{ name: 'garbled', act: 'malformed' }, { name: 'silent', act: 'block', reasons: [] }, { name: 'blank', act: 'block', reasons: ['  '] }]) {
+    await withKit({ kit: { guards: [g] } }, async (k) => {
+      const r = await runGoal({ cwd: k.p.dir, log: () => {}, dryRun: true });
+      assert.equal(r.exitCode, 1, `${g.name}: ${r.message}`);
+      assert.match(r.message, new RegExp(`\\b${g.name}\\b`));
+    });
+  }
 });
 
 test('REQ-011-20 nyitl:<name> resolves to plugin-<name>/src/index.mjs beside the core, or under firstPartyDir, never through node_modules', async () => {
@@ -1029,6 +1147,31 @@ test('REQ-011-25 a command that throws or returns anything but an integer from 0
     assert.equal(refused.code, 1);
     assert.equal(refused.stderr.trim().split('\n').length, 1, `one line: ${refused.stderr}`);
     assert.doesNotMatch(refused.stderr, /^\s+at /m, 'no stack trace');
+  });
+});
+
+test('REQ-011-26 resume after a crash never imports a plugin file the crashed iteration changed', async () => {
+  await withKit({ kit: { guards: [{ name: 'look' }] } }, async (k) => {
+    const marker = join(k.out, 'imported');
+    const store = createStore(k.p.dir);
+    const original = await k.p.read('tools/kit.mjs');
+    // A run that died in iteration 2: the lock of a dead process, a running state and its snapshot.
+    await mkdir(join(k.p.dir, '.nyitl'), { recursive: true });
+    const dead = spawnSync(process.execPath, ['-e', '']).pid;
+    await writeFile(join(k.p.dir, '.nyitl', 'run.lock'), `${JSON.stringify({ pid: dead, startedAt: new Date().toISOString(), token: 'crashed' })}\n`);
+    const state = newState({ goalId: 'GOAL-test', branch: 'main', runOptions: RUN_OPTIONS });
+    state.status = 'running';
+    state.currentSpec = 'SPEC-001';
+    state.specs['SPEC-001'] = { ...newSpecState(), iterations: 1, baseSha: await k.p.git('rev-parse', 'HEAD') };
+    state.totals.iterations = 1;
+    await store.writeState(state);
+    const config = await loadConfig(k.p.dir);
+    await store.writeActiveIteration(await takeSnapshot({ repo: k.p.dir, store, config, spec: 'SPEC-001', iteration: 2 }));
+    // The builder rewrote the plugin before the crash.
+    await k.p.write('tools/kit.mjs', `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'imported');\nexport default { name: 'kit', setup() {} };\n`);
+    const r = await resumeGoal({ cwd: k.p.dir, log: () => {} });
+    assert.equal(existsSync(marker), false, `the builder's plugin never ran (exit ${r.exitCode}: ${r.message})`);
+    assert.ok(r.exitCode === 2 || (await k.p.read('tools/kit.mjs')) === original, `a tamper breaker, or the plugin restored: ${r.exitCode} ${r.message}`);
   });
 });
 
